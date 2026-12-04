@@ -1,5 +1,6 @@
-// Fish Audio TTS - SillyTavern Extension v2.2.0
-// v2.2.0: 正文一次、对话一次，播的时候再切交替播 — 生成只调两次 Fish：全部正文拼一段（[break] 分隔）用正文音声调一次、全部对话拼一段用对话音声调一次（没设分开只调一次）；生成走带时间戳接口 /v1/tts/stream/with-timestamp 拿字级时间戳，算出每个小段在长音频里的起止，Web Audio 解码后按原文交替顺序切着播；时间戳拿不到按字数比例兜底切并在状态区提示；暂停暂停当前切段、±10 秒在整个交替队列时间轴上跳
+// Fish Audio TTS - SillyTavern Extension v2.3.0
+// v2.3.0: 还是交替生成吧 — 取消 v2.2.0 的正文一次、对话一次、播时按时间戳切交替播，回到按交替次数生成：整条消息按正文/对话类型换段，正文变对话、对话变正文就换一段，每一段单独调一次 Fish（普通接口 POST /v1/tts）、用那一段自己的音声/速度合成，按原文顺序一段一段接着播；交替 2 次就 2 次、交替 5 次就 5 次；不再调带时间戳接口、不再按时间戳切音频；没设正文对话分开时整条只生成一次；取消 800 字切块不变，只有整段超过 Fish 10,000 字符上限才按上限兜底切；边播边预生成保留（第一段播时后台提前生成后面 1~2 段，并发最多 2 个）
+// v2.2.0: （已被 v2.3.0 取消）正文一次、对话一次、播时按时间戳切交替播
 // v2.1.0: 取消 800 字切块，全部生成 — 不再按 800 字把长文切成多段，整条消息按正文/对话类型一次生成完（Fish API 一次最多 10,000 字符，整条消息一般都在范围内，直接一次发过去）；没设正文对话分开（开关关了、或两组音声/速度都一样）时整条只调一次 Fish、只生成一次、只播一段；设了分开时把连续同类型合并成一大段再生成，正文变对话、对话变正文才换一段，一条消息通常正文一段+对话一段共两次，交替多就按交替次数算，不再按 800 字多切；只有整段超过 10,000 字符时才按 10,000 上限兜底切；边播边预生成保留（第一段播时后台提前生成第二段，只有一段时不用预生成）
 // v2.0.0: 判断引号里是对话还是拟声词/物品声，改成最简单的字数规则，不再靠内置拟声词表，也不用复杂的句子结构判断 — 引号“”里的内容少于 5 个字就归正文（按正文音声/速度读），5 个字及以上才算对话（用对话音声/速度）；内置拟声词表只作兜底（内容明明是词表里那种拟声词时才补判正文），不是主要判断；自定义拟声词只是可选补充，不填完全能用；改判后按 v1.8.0 合并规则并入前后正文一起读，不单独成段；开关「拟声词按正文读」默认开、关了回到引号里都算对话
 // 角色回复自动调用 Fish Audio 合成语音并播放
@@ -13,7 +14,6 @@
 const extensionName = 'fish-audio-tts';
 const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
 const API_URL = 'https://api.fish.audio/v1/tts';
-const TIMESTAMP_API_URL = 'https://api.fish.audio/v1/tts/stream/with-timestamp';
 
 const defaultSettings = {
   apiKey: '',
@@ -418,9 +418,9 @@ function deleteSelectedVoice(){
   persistSettings(); renderVoiceUI(); toast('info','已删除音声：'+(removed?removed.name:''));
 }
 // ---- v1.4.0 播放控制：暂停/继续、停止生成、手动生成、±10秒 ----
-// ==== v2.2.0 交替播放队列引擎（Web Audio）：正文/对话各生成一次长音频，
-// 播的时候按原文交替顺序、按时间段切出来依次播。暂停 = 暂停当前切段；
-// ±10 秒在整个交替队列的时间轴上跳，不只在一段长音频里跳。====
+// ==== 播放队列引擎（Web Audio）：一次播一段的音频（v2.3.0 起每段单独
+// 生成、单独播，播完一段 speak 再送下一段）。暂停 = 暂停当前段；
+// ±10 秒在当前段内前后跳。====
 let audioCtx = null;
 let playQueue = []; // [{buffer, start, end, type, text, globalStart, duration}]
 let queueIndex = -1;
@@ -517,7 +517,7 @@ async function decodeBlobToBuffer(blob){
   return await ctx.decodeAudioData(ab.slice(0));
 }
 function pauseResume(){
-  // v2.2.0：交替队列播放中，暂停 = 暂停当前切段（挂起整个 AudioContext，位置不走）
+  // 队列播放中，暂停 = 暂停当前段（挂起整个 AudioContext，位置不走）
   if (playQueue.length && currentSource){
     const ctx = getAudioCtx(); if (!ctx) return;
     try{
@@ -539,7 +539,7 @@ function stopGeneration(){
   updateStatus('idle',{preview:'',messageId:null}); setStatus('已停止生成'); toast('info','已停止生成');
 }
 function seekBy(delta){
-  // v2.2.0：在整个交替队列的时间轴上前后跳 10 秒，跨切段、跨正文/对话都可以
+  // 在当前段的时间轴上前后跳 10 秒
   if (playQueue.length){
     const target = Math.min(Math.max(0, getQueuePosition() + Number(delta||0)), Math.max(0, queueTotalDuration - 0.05));
     let idx = playQueue.findIndex(it => target >= it.globalStart && target < it.globalStart + it.duration);
@@ -785,7 +785,13 @@ return text;
 const MAX_API_CHARS = 10000; // Fish API 一次最多 10,000 字符；v2.1.0 起只作兜底上限，不再按 800 字切块
 function splitText(text, maxLen = MAX_API_CHARS) {
 if (text.length <= maxLen) return [text];
-const sentences = text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) || [text];
+const rawSentences = text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) || [text];
+// 单句本身就超过上限时先按上限硬切，保证每块都不超过 maxLen
+const sentences = [];
+for (const s of rawSentences) {
+  if (s.length <= maxLen) { sentences.push(s); continue; }
+  for (let i = 0; i < s.length; i += maxLen) sentences.push(s.slice(i, i + maxLen));
+}
 const chunks = []; let cur = '';
 for (const s of sentences) {
 if ((cur + s).length > maxLen && cur) { chunks.push(cur.trim()); cur = s;}
@@ -882,7 +888,7 @@ function reclassifyOnomatopoeia(parts){
 }
 // 新名字，同一件事：把引号里少于 5 个字（或兜底命中拟声词）的小段改判正文
 const reclassifyShortQuotes = reclassifyOnomatopoeia;
-// ---- v1.8.0 合并 / v2.1.0 取消 800 字切块：连续同类型合并成一大段，整段一次生成 ----
+// ---- v1.8.0 合并 / v2.1.0 取消 800 字切块 / v2.3.0 恢复按此分段交替生成：连续同类型合并成一段，每段单独生成 ----
 // v1.7.0 的做法是每个引号小段各自发一个请求，段数变多、每段变短；
 // v1.8.0 先合并连续同类型；v2.1.0 再取消 800 字切块，改成：
 //   1) 先合并连续同类型小段（splitByDialogue 本身按引号交替出段，中间只隔着空段 /
@@ -991,78 +997,17 @@ function resolveVoiceForType(type){
   return { referenceId: ref, speed };
 }
 
-// ---- v2.2.0 正文一次、对话一次，播的时候再切交替播 ----
-// 生成只调两次 Fish（没设分开时只调一次）：
-//   正文：把整条消息里全部正文按原文顺序拼成一段（中间加 [break] 分隔），用正文音声/速度调一次；
-//   对话：把全部对话同样拼成一段，用对话音声/速度调一次。
-// 播放时再按原文交替顺序切着播：用带时间戳接口拿字级时间戳，算出每个小段在
-// 各自长音频里的起止时间，用 Web Audio 解码后按时间段切出来依次播：
-// 正文一段、对话一段、再正文一段……时间戳拿不到时按字数比例估算切分（兜底），
-// 并在状态区提示「时间戳缺失，按字数比例切，可能有轻微偏差」，顺序不会错。
-const JOIN_BREAK = ' [break] ';
-function charLen(t){ return [...String(t || '')].length; }
-function buildAlternatingPlan(text){
-  const whole = String(text || '');
-  const s = getSettings();
-  if (!whole.trim()) return { split: false, ordered: [], narrationText: '', dialogueText: '', narrationSlices: [], dialogueSlices: [] };
-  if (!s.splitVoices || splitVoicesAreIdentical()){
-    const one = [{ text: whole, type: 'narration' }];
-    return { split: false, ordered: one, narrationText: whole, dialogueText: '', narrationSlices: one, dialogueSlices: [] };
-  }
-  // 按引号分小段（少于 5 个字的引号内容先改判正文）→ 连续同类型合并，保留原文交替顺序
-  const groups = mergeConsecutiveSameType(reclassifyOnomatopoeia(splitByDialogue(whole)));
-  const narrationSlices = groups.filter(g => g.type !== 'dialogue');
-  const dialogueSlices = groups.filter(g => g.type === 'dialogue');
-  return {
-    split: dialogueSlices.length > 0,
-    ordered: groups,
-    narrationText: narrationSlices.map(g => g.text).join(JOIN_BREAK),
-    dialogueText: dialogueSlices.map(g => g.text).join(JOIN_BREAK),
-    narrationSlices, dialogueSlices,
-  };
-}
-// 按字数比例兜底：小段在长音频里占的时长 = 它字数占同类总字数的比例
-function computeRangesByProportion(slices, duration){
-  const total = slices.reduce((a, g) => a + charLen(g.text), 0);
-  let cum = 0;
-  return slices.map(g => {
-    const len = charLen(g.text);
-    const start = total ? (duration * cum / total) : 0;
-    cum += len;
-    const end = total ? (duration * cum / total) : duration;
-    return { start, end, usedFallback: true };
-  });
-}
-// 用字级时间戳算每个小段的起止：小段按字数在时间戳序列里依次占位
-// （[break] 分隔符不发声、不占时间戳）。时间戳条数和总字数对不齐时，
-// 按索引比例映射到时间戳上；实在没有时间戳就返回 null 让上层走比例兜底。
-function computeRangesFromTimestamps(slices, timestamps, duration){
-  if (!timestamps || !timestamps.length) return null;
-  const total = slices.reduce((a, g) => a + charLen(g.text), 0);
-  if (!total) return null;
-  const n = timestamps.length;
-  let cum = 0; let usedFallback = false;
-  const ranges = slices.map(g => {
-    const len = charLen(g.text);
-    const i0 = Math.min(n - 1, Math.floor(cum / total * n));
-    cum += len;
-    const i1 = Math.max(i0 + 1, Math.min(n, Math.ceil(cum / total * n)));
-    let start = timestamps[i0] ? Number(timestamps[i0].start) : NaN;
-    let end = timestamps[i1 - 1] ? Number(timestamps[i1 - 1].end) : NaN;
-    if (!isFinite(start) || !isFinite(end) || end <= start){
-      usedFallback = true;
-      start = duration * (cum - len) / total; end = duration * cum / total;
-    }
-    start = Math.max(0, Math.min(duration, start)); end = Math.max(start, Math.min(duration, end));
-    return { start, end, usedFallback };
-  });
-  return { ranges, usedFallback };
-}
-function resolveSliceRanges(slices, timestamps, duration){
-  const byTs = computeRangesFromTimestamps(slices, timestamps, duration);
-  if (byTs) return byTs;
-  return { ranges: computeRangesByProportion(slices, duration), usedFallback: true };
-}
+// ---- v2.3.0 交替生成：按正文/对话交替次数逐段生成 ----
+// 取消 v2.2.0 的「正文一次、对话一次、播时按时间戳切交替播」：
+// 不再把全部正文拼成一段、全部对话拼成一段，不再调带时间戳的接口，
+// 也不再按时间戳或字数比例切音频。
+// 回到按交替次数生成（splitTextTyped 的分段）：整条消息按正文/对话类型
+// 换段，正文变对话、对话变正文就换一段，每一段单独调一次普通接口
+// POST /v1/tts、用那一段自己的音声/速度合成，再按原文顺序一段一段
+// 接着播；交替 2 次就生成 2 次，交替 5 次就生成 5 次。
+// 没设正文对话分开时整条只生成一次；不按 800 字切块，只有整段超过
+// Fish 10,000 字符上限才按上限兜底切。边播边预生成保留：第一段播的
+// 时候后台提前生成后面 1~2 段（并发最多 2 个），段间不用等。
 
 // ---- Fish Audio 调用 ----
 function errorMessage(status) {
@@ -1093,89 +1038,7 @@ async function synthesize(text, signal, voiceOpts = {}) {
   if (!res.ok) throw new Error(errorMessage(res.status));
   return await res.blob();
 }
-// ---- v2.2.0 带时间戳合成：POST /v1/tts/stream/with-timestamp ----
-// 返回 { blob, timestamps: [{text,start,end}] | null }。接口拿不到时间戳、
-// 响应格式对不上、或接口报错时，自动回退普通合成（blob 照常有，timestamps 为 null），
-// 上层再按字数比例切，播放顺序不会错。
-function normalizeTimestamps(list){
-  if (!Array.isArray(list) || !list.length) return null;
-  const out = [];
-  for (const it of list){
-    if (!it || typeof it !== 'object') continue;
-    const start = Number(it.start !== undefined ? it.start : (it.start_time !== undefined ? it.start_time : it.begin));
-    const end = Number(it.end !== undefined ? it.end : (it.end_time !== undefined ? it.end_time : it.finish));
-    if (!isFinite(start) || !isFinite(end)) continue;
-    out.push({ text: String(it.text !== undefined ? it.text : (it.char !== undefined ? it.char : (it.word || ''))), start, end });
-  }
-  if (!out.length) return null;
-  const maxEnd = Math.max(...out.map(x => x.end));
-  if (maxEnd > 1000){ for (const x of out){ x.start /= 1000; x.end /= 1000; } } // 毫秒转秒
-  out.sort((a, b) => a.start - b.start);
-  return out;
-}
-function collectFromPayload(node, acc, depth = 0){
-  if (!node || depth > 6) return;
-  if (Array.isArray(node)){ for (const x of node) collectFromPayload(x, acc, depth + 1); return; }
-  if (typeof node !== 'object') return;
-  for (const [k, v] of Object.entries(node)){
-    const key = k.toLowerCase();
-    if (Array.isArray(v) && /timestamp|segment|alignment|timing/.test(key)){
-      const norm = normalizeTimestamps(v); if (norm) acc.timestamps = acc.timestamps ? acc.timestamps.concat(norm) : norm;
-    } else if (typeof v === 'string' && /audio|base64|chunk|data/.test(key) && v.length > 80 && /^[A-Za-z0-9+/=\s]+$/.test(v.slice(0, 200))){
-      acc.audioParts.push(v);
-    } else if (v && typeof v === 'object') collectFromPayload(v, acc, depth + 1);
-  }
-}
-function base64PartsToBlob(parts, format){
-  const bytes = [];
-  for (const p of parts){
-    const bin = atob(String(p).replace(/\s+/g, ''));
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    bytes.push(arr);
-  }
-  const mime = format === 'wav' ? 'audio/wav' : (format === 'opus' ? 'audio/opus' : (format === 'flac' ? 'audio/flac' : 'audio/mpeg'));
-  return new Blob(bytes, { type: mime });
-}
-async function synthesizeWithTimestamp(text, signal, voiceOpts = {}) {
-  const s = getSettings();
-  if (!s.apiKey) throw new Error('还没填 API Key：请到扩展设置里填 Fish Audio 的 API Key。');
-  try {
-    const res = await fetch(TIMESTAMP_API_URL, { method: 'POST', signal, headers: ttsHeaders(), body: JSON.stringify(buildTtsBody(text, voiceOpts)) });
-    if (!res.ok) throw new Error(errorMessage(res.status));
-    const ctype = String(res.headers.get('content-type') || '');
-    if (/audio\//.test(ctype) && !/json|ndjson/.test(ctype)){
-      return { blob: await res.blob(), timestamps: null }; // 只回了音频、没时间戳，走比例兜底
-    }
-    const raw = await res.text();
-    const acc = { timestamps: null, audioParts: [] };
-    const trimmed = raw.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')){
-      try { collectFromPayload(JSON.parse(trimmed), acc); } catch(_){}
-    }
-    if (!acc.audioParts.length && !acc.timestamps){
-      // NDJSON / 流式分行 JSON：逐行解析，音频块和时间戳可能分行到达
-      for (const line of raw.split(/\r?\n/)){
-        const t = line.trim().replace(/^data:\s*/, '');
-        if (!t || t === '[DONE]') continue;
-        try { collectFromPayload(JSON.parse(t), acc); } catch(_){}
-      }
-    }
-    let blob = null;
-    if (acc.audioParts.length) blob = base64PartsToBlob(acc.audioParts, s.format || 'mp3');
-    if (acc.timestamps) acc.timestamps = normalizeTimestamps(acc.timestamps);
-    if (!blob){
-      // 有时间戳但没解析出音频：音频再用普通接口取一次，时间戳保留用来切
-      blob = await synthesize(text, signal, voiceOpts);
-    }
-    return { blob, timestamps: acc.timestamps || null };
-  } catch (e) {
-    if (e && e.name === 'AbortError') throw e;
-    console.warn('[Fish Audio TTS] 带时间戳接口不可用，回退普通合成、按字数比例切：', e && e.message);
-    return { blob: await synthesize(text, signal, voiceOpts), timestamps: null };
-  }
-}
-// 旧播放路径（HTML Audio）：Web Audio 不可用时兜底顺序播放单个 blob
+// 旧播放路径（HTML Audio）：Web Audio 不可用时兜底播放单个 blob
 function playBlobLegacy(blob) {
   return new Promise((resolve, reject) => {
     stopAudio(false);
@@ -1191,7 +1054,7 @@ function playBlobLegacy(blob) {
     currentAudio.play().catch(reject);
   });
 }
-// playBlob：单个 blob 也走交替队列引擎（一段），暂停/±10 秒逻辑统一
+// playBlob：单个段的 blob 走播放队列引擎（一段），暂停/±10 秒逻辑统一
 async function playBlob(blob, seq) {
   lastBlob = blob;
   if (!getAudioCtx()) return playBlobLegacy(blob);
@@ -1201,7 +1064,7 @@ async function playBlob(blob, seq) {
 function stopAudio(clearQueue = true) {
   if (clearQueue) stopRequested = true;
   isPaused = false; stopProgressTimer();
-  // v2.2.0：停交替队列（当前切段 + 待播切段一起停，并让 speak 的等待结束）
+  // 停当前段的播放队列，并让 speak 的等待结束
   try { finishQueue(); } catch(_){}
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{});
   if (currentAudio) { try { currentAudio.pause(); } catch (_) {} currentAudio = null; }
@@ -1232,80 +1095,68 @@ async function speak(rawText, messageId = null) {
   toast('info', '正在生成语音…');
   const isStale = () => stopRequested || mySeq !== speakSeq;
   try {
-    const plan = buildAlternatingPlan(text);
-    // 超长兜底：拼完的正文/对话任一超过 Fish 10,000 字符上限时，退回旧的分段顺序播放
-    if ((plan.narrationText && plan.narrationText.length > MAX_API_CHARS) || (plan.dialogueText && plan.dialogueText.length > MAX_API_CHARS)){
-      await speakLegacyChunked(text, messageId, mySeq);
-      return;
-    }
-    const needDialogue = plan.split && !!plan.dialogueText;
-    const totalCalls = needDialogue ? 2 : 1;
-    updateStatus('generating', { preview: preview30(text), messageId, label: needDialogue ? '正在合成（正文 + 对话，共 2 次）…' : '正在合成（1 次）…', detail: needDialogue ? '正在合成（正文 + 对话，共 2 次）…' : '正在合成（1 次）…' });
-    setStatus(needDialogue ? '正在合成：正文一次、对话一次…' : '正在合成…');
-    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    if (controller){ activeSynthControllers.add(controller); currentAbort = controller; }
-    const sig = controller ? controller.signal : undefined;
-    const jobs = [];
-    if (plan.narrationText) jobs.push(synthesizeWithTimestamp(plan.narrationText, sig, resolveVoiceForType('narration')).then(r => ({ kind: 'narration', ...r })));
-    if (needDialogue) jobs.push(synthesizeWithTimestamp(plan.dialogueText, sig, resolveVoiceForType('dialogue')).then(r => ({ kind: 'dialogue', ...r })));
-    const results = await Promise.all(jobs);
-    if (controller) activeSynthControllers.delete(controller);
-    if (isStale()) { console.log('[Fish Audio TTS] 合成已被新消息打断 seq=', mySeq); return; }
-    const narrRes = results.find(r => r.kind === 'narration') || null;
-    const dlgRes = results.find(r => r.kind === 'dialogue') || null;
-    if (narrRes) lastBlob = narrRes.blob;
-    if (messageId != null && narrRes) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, blob: narrRes.blob, text, rawText }); }
-    // Web Audio 不可用：退回按原文顺序逐段顺序播放整段 blob（只有一段时直接播）
-    if (!getAudioCtx()){
-      if (!plan.split){ if (narrRes) await playBlobLegacy(narrRes.blob); }
-      else { console.warn('[Fish Audio TTS] Web Audio 不可用，无法切交替播，改为正文整段播完再播对话整段'); if (narrRes) await playBlobLegacy(narrRes.blob); if (dlgRes && !isStale()) await playBlobLegacy(dlgRes.blob); }
-      if (!isStale()){ updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
-      return;
-    }
-    // 解码两段长音频，按时间戳（或比例兜底）算每个小段的起止，再按原文顺序组交替队列
-    let usedFallback = false;
-    const buffers = {};
-    const rangesByKind = {};
-    if (narrRes){
-      buffers.narration = await decodeBlobToBuffer(narrRes.blob);
-      const rr = resolveSliceRanges(plan.narrationSlices, narrRes.timestamps, buffers.narration.duration);
-      rangesByKind.narration = rr.ranges; if (rr.usedFallback && plan.narrationSlices.length) usedFallback = true;
-    }
-    if (dlgRes){
-      buffers.dialogue = await decodeBlobToBuffer(dlgRes.blob);
-      const rr = resolveSliceRanges(plan.dialogueSlices, dlgRes.timestamps, buffers.dialogue.duration);
-      rangesByKind.dialogue = rr.ranges; if (rr.usedFallback && plan.dialogueSlices.length) usedFallback = true;
-    }
-    if (isStale()) return;
-    const counters = { narration: 0, dialogue: 0 };
-    const items = [];
-    for (const slice of plan.ordered){
-      const kind = slice.type === 'dialogue' ? 'dialogue' : 'narration';
-      const i = counters[kind]++;
-      const buf = buffers[kind]; const rg = rangesByKind[kind] && rangesByKind[kind][i];
-      if (!buf || !rg) continue;
-      items.push({ buffer: buf, start: rg.start, end: rg.end, type: kind, text: slice.text });
-    }
-    if (!items.length) throw new Error('音频切分失败：没有可播放的片段');
-    const fallbackHint = '时间戳缺失，按字数比例切，可能有轻微偏差';
-    if (usedFallback){
-      toast('warning', fallbackHint);
-      console.warn('[Fish Audio TTS] ' + fallbackHint);
-    }
-    const total = items.length;
-    const onSlice = (idx) => {
-      const it = items[idx]; if (!it) return;
-      const label = `播放中（${typeLabel(it.type)} ${idx + 1}/${total}）` + (usedFallback ? ' · ' + fallbackHint : '');
-      updateStatus('playing', { preview: preview30(text), messageId, label, detail: label });
-      setStatus(label);
+    // v2.3.0：按交替次数分段 — 没设分开时只有一段；设了分开时正文/对话
+    // 类型变了才换一段；不按字数切块，超过 10,000 字符才兜底切。
+    const segments = splitTextTyped(text);
+    const total = segments.length;
+    if (!total) return;
+    // 边播边预生成：每段的合成 Promise 先放进 prefetchCache，后台先跑；
+    // 播放当前段时提前启动后面 1~2 段，并发最多 2 个。
+    const cache = prefetchCache;
+    const startPrefetch = (idx) => {
+      if (idx < 0 || idx >= total || cache.has(idx)) return;
+      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      if (controller) activeSynthControllers.add(controller);
+      const seg = segments[idx];
+      const p = synthesize(seg.text, controller ? controller.signal : undefined, resolveVoiceForType(seg.type))
+        .then(blob => ({ ok: true, blob }))
+        .catch(error => ({ ok: false, error }))
+        .finally(() => { if (controller) activeSynthControllers.delete(controller); });
+      cache.set(idx, p);
     };
-    updateStatus('playing', { preview: preview30(text), messageId, label: `播放中（1/${total}）` + (usedFallback ? ' · ' + fallbackHint : ''), detail: `播放中（1/${total}）` });
-    await playQueueItems(items, mySeq, onSlice);
+    let synthDone = 0;
+    const failed = [];
+    startPrefetch(0);
+    if (total > 1) startPrefetch(1);
+    for (let idx = 0; idx < total; idx++) {
+      if (isStale()) break;
+      const seg = segments[idx];
+      if (!cache.has(idx)) {
+        const label = `正在合成（${idx + 1}/${total}）…`;
+        updateStatus('generating', { preview: preview30(text), messageId, label, detail: label });
+        setStatus(label);
+      }
+      const res = await cache.get(idx);
+      cache.delete(idx);
+      if (isStale()) break;
+      if (!res || !res.ok) {
+        const e = (res && res.error) || new Error('合成失败');
+        if ((e && e.name === 'AbortError') || isStale()) break;
+        failed.push({ idx, reason: (e && e.message) || String(e), type: seg.type });
+        // 这一段失败只跳过这一段，后面的段继续预生成、继续播
+        startPrefetch(idx + 1);
+        continue;
+      }
+      synthDone++;
+      lastBlob = res.blob;
+      if (messageId != null && idx === 0) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, blob: res.blob, text, rawText }); }
+      // 当前段开播前，先把后面 1~2 段的预生成启动起来（段间不用等）
+      startPrefetch(idx + 1);
+      startPrefetch(idx + 2);
+      const playLabel = total > 1
+        ? `播放中（${typeLabel(seg.type)} ${idx + 1}/${total}）` + (synthDone < total ? ` · 已合成 ${synthDone}/${total}` : '')
+        : '播放中';
+      updateStatus('playing', { preview: preview30(text), messageId, label: playLabel, detail: playLabel });
+      setStatus(playLabel);
+      await playBlob(res.blob, mySeq);
+    }
     if (!isStale()){
-      const doneLabel = usedFallback ? '播放完成 · ' + fallbackHint : '播放完成';
-      updateStatus('done', { preview: preview30(text), messageId, label: doneLabel, detail: doneLabel });
-      toast('success', '播放完成');
-      setStatus(doneLabel, 'ok');
+      if (failed.length){
+        const f = failed[failed.length - 1];
+        const t = `第 ${f.idx + 1}/${total} 段（${typeLabel(f.type)}段）合成失败：${f.reason}`;
+        updateStatus('error', { error: t, preview: preview30(text), messageId }); setStatus(t, 'error');
+        toast('error', '生成失败：' + t);
+      } else { updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
     } else if (mySeq === speakSeq && stopRequested) {
       updateStatus('idle', { preview: preview30(text), messageId: null });
     }
@@ -1317,37 +1168,6 @@ async function speak(rawText, messageId = null) {
     setStatus(reason, 'error');
     toast('error', '生成失败：' + reason);
   } finally { if (mySeq === speakSeq) { isPlayingQueue = false; } }
-}
-// 超长消息兜底（拼段超过 10,000 字符上限时）：旧的分段合成 + 顺序播放，一段失败只报那一段
-async function speakLegacyChunked(text, messageId, mySeq){
-  const chunks = splitTextTyped(text);
-  const total = chunks.length;
-  const isStale = () => stopRequested || mySeq !== speakSeq;
-  const failed = [];
-  for (let idx = 0; idx < total; idx++){
-    if (isStale()) break;
-    updateStatus('generating', { preview: preview30(text), messageId, label: `正在合成（${idx + 1}/${total}）…`, detail: `正在合成（${idx + 1}/${total}）…` });
-    try {
-      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      if (controller) activeSynthControllers.add(controller);
-      const blob = await synthesize(chunks[idx].text, controller ? controller.signal : undefined, resolveVoiceForType(chunks[idx].type));
-      if (controller) activeSynthControllers.delete(controller);
-      if (isStale()) break;
-      lastBlob = blob;
-      updateStatus('playing', { preview: preview30(text), messageId, label: `播放中（${idx + 1}/${total}）`, detail: `播放中（${idx + 1}/${total}）` });
-      await playBlob(blob, mySeq);
-    } catch (e) {
-      if ((e && e.name === 'AbortError') || isStale()) break;
-      failed.push({ idx, reason: (e && e.message) || String(e), type: chunks[idx].type });
-    }
-  }
-  if (!isStale()){
-    if (failed.length){
-      const f = failed[failed.length - 1];
-      const t = `第 ${f.idx + 1}/${total} 段（${typeLabel(f.type)}段）合成失败：${f.reason}`;
-      updateStatus('error', { error: t, preview: preview30(text), messageId }); setStatus(t, 'error');
-    } else { updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
-  }
 }
 
 // ---- 事件：角色回复自动朗读 ----
@@ -1472,5 +1292,5 @@ jQuery(async () => {
   ensureFloatBar();
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v2.2.0');
+  console.log('[Fish Audio TTS] 已加载 v2.3.0');
 });
