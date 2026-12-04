@@ -59,7 +59,28 @@
         <button id="fish_tts_stop_btn" class="menu_button">停止播放</button>
         <button id="fish_tts_replay_btn" class="menu_button">重播上一段</button>
       </div>
-      <div id="fish_tts_status" class="fish-tts-status"></div>
+
+      <div class="fish-tts-status-panel" id="fish_tts_status_panel" aria-live="polite">
+        <div class="fish-tts-status-panel-title">生成状态</div>
+        <div class="fish-tts-status-row">
+          <span class="fish-tts-status-label">当前状态</span>
+          <span id="fish_tts_state_badge" class="fish-tts-badge fish-tts-badge-idle">空闲</span>
+          <span id="fish_tts_status" class="fish-tts-status">空闲</span>
+        </div>
+        <div class="fish-tts-status-row">
+          <span class="fish-tts-status-label">最后一条</span>
+          <span id="fish_tts_last_text" class="fish-tts-status-value">—</span>
+        </div>
+        <div class="fish-tts-status-row">
+          <span class="fish-tts-status-label">时间</span>
+          <span id="fish_tts_last_time" class="fish-tts-status-value">—</span>
+        </div>
+        <div class="fish-tts-status-row" id="fish_tts_last_error_row" style="display:none;">
+          <span class="fish-tts-status-label">失败原因</span>
+          <span id="fish_tts_last_error" class="fish-tts-status-value fish-tts-error-text"></span>
+        </div>
+        <small>状态也会同步弹 toastr 提示、显示在聊天右下角浮动条和消息旁的喇叭图标上。打开浏览器控制台搜 [Fish Audio TTS] 也能看到每次状态变化。</small>
+      </div>
     </div>
   </div>
 </div>

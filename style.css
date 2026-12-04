@@ -43,7 +43,6 @@
   margin-top: 12px;
 }
 .fish-tts-status {
-  margin-top: 8px;
   font-size: 0.9em;
   min-height: 1.2em;
   opacity: 0.9;
@@ -52,3 +51,63 @@
 }
 .fish-tts-status.error { color: #ff7b7b; }
 .fish-tts-status.ok { color: #7be495; }
+/* 状态面板 v1.2.0 */
+.fish-tts-status-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(127,127,127,0.35);
+  background: rgba(127,127,127,0.08);
+}
+.fish-tts-status-panel-title { font-weight: 700; margin-bottom: 8px; }
+.fish-tts-status-row { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; font-size: 0.92em; line-height: 1.45; }
+.fish-tts-status-label { flex: 0 0 64px; opacity: 0.75; }
+.fish-tts-status-value { flex: 1; word-break: break-word; white-space: pre-wrap; }
+.fish-tts-error-text { color: #ff7b7b; }
+.fish-tts-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 8px; border-radius: 999px; font-size: 0.85em; font-weight: 700;
+  border: 1px solid rgba(127,127,127,0.4); white-space: nowrap;
+}
+.fish-tts-badge-idle { opacity: 0.85; }
+.fish-tts-badge-generating { color: #ffd166; border-color: rgba(255,209,102,0.6); background: rgba(255,209,102,0.12); }
+.fish-tts-badge-playing { color: #7be495; border-color: rgba(123,228,149,0.55); background: rgba(123,228,149,0.12); }
+.fish-tts-badge-done { color: #7be495; border-color: rgba(123,228,149,0.55); background: rgba(123,228,149,0.10); }
+.fish-tts-badge-error { color: #ff7b7b; border-color: rgba(255,123,123,0.6); background: rgba(255,123,123,0.12); }
+/* 浮动状态条 */
+#fish-tts-float {
+  position: fixed; right: 16px; bottom: 16px; z-index: 9999;
+  display: none; align-items: center; gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 9px 12px; border-radius: 999px;
+  background: rgba(20,20,20,0.92); color: #fff;
+  border: 1px solid rgba(255,255,255,0.22);
+  box-shadow: 0 6px 24px rgba(0,0,0,0.35);
+  font-size: 13px; line-height: 1.35; cursor: pointer;
+}
+#fish-tts-float.fish-tts-float-show { display: inline-flex; }
+#fish-tts-float.fish-tts-float-error { background: rgba(90,18,18,0.95); border-color: rgba(255,123,123,0.7); }
+#fish-tts-float.fish-tts-float-playing { background: rgba(14,70,32,0.95); }
+#fish-tts-float .fish-tts-float-close { opacity: 0.7; margin-left: 2px; }
+.fish-tts-spinner {
+  width: 14px; height: 14px; flex: 0 0 14px; border-radius: 50%;
+  border: 2px solid rgba(255,255,255,0.35); border-top-color: #fff;
+  animation: fish-tts-spin 0.8s linear infinite;
+}
+@keyframes fish-tts-spin { to { transform: rotate(360deg); } }
+/* 消息旁喇叭图标 */
+.fish-tts-msg-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; margin-left: 6px; border-radius: 50%;
+  border: 1px solid rgba(127,127,127,0.35); background: transparent;
+  color: inherit; cursor: pointer; vertical-align: middle; font-size: 13px;
+}
+.fish-tts-msg-btn:hover { background: rgba(127,127,127,0.15); }
+.fish-tts-msg-btn[data-state="generating"] { color: #e6a817; }
+.fish-tts-msg-btn[data-state="playing"] { color: #2fbf71; }
+.fish-tts-msg-btn[data-state="error"] { color: #fff; background: #d33; border-color: #d33; }
+.fish-tts-msg-btn .fish-tts-msg-spinner {
+  width: 13px; height: 13px; border-radius: 50%;
+  border: 2px solid rgba(127,127,127,0.35); border-top-color: currentColor;
+  animation: fish-tts-spin 0.8s linear infinite;
+}

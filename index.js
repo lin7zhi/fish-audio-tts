@@ -1,5 +1,6 @@
-// Fish Audio TTS - SillyTavern Extension
+// Fish Audio TTS - SillyTavern Extension v1.2.0
 // 角色回复自动调用 Fish Audio 合成语音并播放
+// v1.2.0: 状态反馈 — 设置面板状态区 / toastr / 右下角浮动条 / 消息旁喇叭图标 / 新消息打断旧音频
 const extensionName = 'fish-audio-tts';
 const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
 const API_URL = 'https://api.fish.audio/v1/tts';
@@ -22,6 +23,117 @@ let lastText = '';
 let isPlayingQueue = false;
 let stopRequested = false;
 const spokenKeys = new Set();
+// ---- v1.2.0 状态反馈 ----
+let speakSeq = 0;
+let currentAbort = null;
+let currentMessageId = null;
+let currentRawText = '';
+let floatHideTimer = null;
+const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', error: '生成失败', done: '已完成' };
+let currentStatus = { status: 'idle', label: '空闲', preview: '', time: '', error: '', messageId: null };
+const messageState = new Map(); // messageId -> {state, rawText, blob, text}
+function fmtTime(d){ try{ return new Date(d||Date.now()).toLocaleString(); }catch(_){ return ''; } }
+function preview30(t){ const s=String(t||'').replace(/\s+/g,' ').trim(); return s.length>30? s.slice(0,30)+'…' : s; }
+function toast(kind, msg, title='Fish Audio TTS'){
+  try{
+    if (typeof toastr==='undefined') return;
+    const opts={timeOut: kind==='error'?6000:2500, extendedTimeOut:1000, closeButton:true};
+    if(kind==='error') toastr.error(msg,title,opts);
+    else if(kind==='success') toastr.success(msg,title,opts);
+    else if(kind==='warning') toastr.warning(msg,title,opts);
+    else toastr.info(msg,title,opts);
+  }catch(_){}
+}
+function ensureFloatBar(){
+  let el=document.querySelector('#fish-tts-float');
+  if(el) return el;
+  el=document.createElement('div'); el.id='fish-tts-float'; el.title='点击关闭';
+  el.innerHTML='<span class="fish-tts-float-icon"></span><span class="fish-tts-float-text"></span><span class="fish-tts-float-close">×</span>';
+  el.addEventListener('click',()=>{ el.classList.remove('fish-tts-float-show'); console.log('[Fish Audio TTS] 浮动状态条已关闭', currentStatus); });
+  document.body.appendChild(el); return el;
+}
+function renderFloatBar(){
+  const el=ensureFloatBar(); if(!el) return;
+  const icon=el.querySelector('.fish-tts-float-icon'); const txt=el.querySelector('.fish-tts-float-text');
+  el.classList.remove('fish-tts-float-error','fish-tts-float-playing');
+  if(currentStatus.status==='generating'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='<span class="fish-tts-spinner"></span>'; txt.textContent='正在生成语音…'; }
+  else if(currentStatus.status==='playing'){ el.classList.add('fish-tts-float-show','fish-tts-float-playing'); icon.innerHTML='🔊'; txt.textContent='播放中'; }
+  else if(currentStatus.status==='error'){ el.classList.add('fish-tts-float-show','fish-tts-float-error'); icon.innerHTML='⚠'; txt.textContent='生成失败：'+(currentStatus.error||'未知错误'); }
+  else if(currentStatus.status==='done'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='✓'; txt.textContent='已完成'; clearTimeout(floatHideTimer); floatHideTimer=setTimeout(()=>el.classList.remove('fish-tts-float-show'),3000); }
+  else { el.classList.remove('fish-tts-float-show'); }
+}
+function findMessageEl(messageId){
+  if(messageId==null) return null;
+  return document.querySelector(`.mes[mesid="${messageId}"]`) || document.querySelector(`[mesid="${messageId}"]`);
+}
+function ensureMsgIcon(messageId, retry=0){
+  if(messageId==null) return null;
+  let btn=document.querySelector(`.fish-tts-msg-btn[data-mesid="${messageId}"]`);
+  if(btn) return btn;
+  const mes=findMessageEl(messageId);
+  if(!mes){ if(retry<5) setTimeout(()=>ensureMsgIcon(messageId,retry+1),300*(retry+1)); return null; }
+  btn=document.createElement('button'); btn.type='button'; btn.className='fish-tts-msg-btn'; btn.dataset.mesid=String(messageId); btn.dataset.state='idle'; btn.title='Fish Audio TTS：点击重播，失败时点击重试'; btn.innerHTML='🔊';
+  btn.addEventListener('click',(ev)=>{ ev.preventDefault(); ev.stopPropagation(); onMsgIconClick(messageId); });
+  const host=mes.querySelector('.extraMesButtons')||mes.querySelector('.mes_buttons')||mes.querySelector('.mes_block')||mes;
+  host.appendChild(btn); return btn;
+}
+function setMsgIconState(messageId, state){
+  if(messageId==null) return;
+  const prev=messageState.get(messageId)||{}; messageState.set(messageId,{...prev,state});
+  const btn=ensureMsgIcon(messageId); if(!btn) return;
+  btn.dataset.state=state;
+  if(state==='generating') btn.innerHTML='<span class="fish-tts-msg-spinner"></span>';
+  else if(state==='playing') btn.innerHTML='🔊';
+  else if(state==='error') btn.innerHTML='!';
+  else btn.innerHTML='🔊';
+  btn.title= state==='error' ? '生成失败，点击重试' : state==='generating' ? '正在生成语音，点击停止' : '点击重播';
+}
+async function onMsgIconClick(messageId){
+  const rec=messageState.get(messageId);
+  const st=rec?rec.state:'';
+  if(st==='generating'||st==='playing'){ cancelCurrent('用户点击消息图标停止'); return; }
+  if(rec && rec.blob && st!=='error'){ try{ stopRequested=false; await playBlob(rec.blob, speakSeq); }catch(e){ updateStatus('error',{error:e.message||String(e),messageId}); } return; }
+  const raw= (rec&&rec.rawText) || '';
+  if(raw) speak(raw, messageId);
+  else {
+    try{ const ctx=SillyTavern.getContext(); const m=ctx.chat && ctx.chat[messageId]; if(m&&m.mes) speak(m.mes, messageId); }catch(_){}
+  }
+}
+function updateStatus(status, opts={}){
+  const label=STATUS_LABELS[status]||status;
+  const preview= opts.preview!==undefined? opts.preview : (opts.text? preview30(opts.text): currentStatus.preview);
+  const time= fmtTime();
+  const error= status==='error'? (opts.error||'') : (opts.error!==undefined? opts.error: (status==='generating'||status==='playing'? '' : currentStatus.error));
+  currentStatus={status,label,preview,time,error: status==='error'?error:'',messageId: opts.messageId!==undefined?opts.messageId:currentStatus.messageId};
+  // 控制台
+  const logMsg=`[Fish Audio TTS] 状态: ${label} | 消息: ${preview||'—'} | 时间: ${time}`+(currentStatus.error?` | 失败原因: ${currentStatus.error}`:'');
+  if(status==='error') console.error(logMsg); else console.log(logMsg);
+  // 设置面板
+  try{
+    const badge=document.querySelector('#fish_tts_state_badge');
+    if(badge){ badge.textContent=label; badge.className='fish-tts-badge fish-tts-badge-'+status; }
+    const stEl=document.querySelector('#fish_tts_status');
+    if(stEl){ stEl.textContent= status==='error'? ('生成失败：'+currentStatus.error) : label; stEl.className='fish-tts-status '+(status==='error'?'error':status==='done'?'ok':''); }
+    const lt=document.querySelector('#fish_tts_last_text'); if(lt) lt.textContent= preview||'—';
+    const tm=document.querySelector('#fish_tts_last_time'); if(tm) tm.textContent=time;
+    const erRow=document.querySelector('#fish_tts_last_error_row'); const er=document.querySelector('#fish_tts_last_error');
+    if(erRow&&er){ if(status==='error'&&currentStatus.error){ er.textContent=currentStatus.error; erRow.style.display='flex'; } else { erRow.style.display='none'; er.textContent=''; } }
+  }catch(e){ console.warn('[Fish Audio TTS] 更新设置面板状态失败',e); }
+  renderFloatBar();
+  if(opts.messageId!==undefined && opts.messageId!==null){
+    if(status==='generating') setMsgIconState(opts.messageId,'generating');
+    else if(status==='playing') setMsgIconState(opts.messageId,'playing');
+    else if(status==='error') setMsgIconState(opts.messageId,'error');
+    else if(status==='done') setMsgIconState(opts.messageId,'done');
+  }
+}
+function cancelCurrent(reason){
+  speakSeq++; stopRequested=true;
+  try{ if(currentAbort) currentAbort.abort(); }catch(_){}
+  currentAbort=null; stopAudio(false);
+  console.log('[Fish Audio TTS] 已打断上一条', reason||'');
+}
+
 
 function getSettings() {
   const { extensionSettings } = SillyTavern.getContext();
@@ -37,6 +149,7 @@ function getSettings() {
 }
 
 function setStatus(msg, type = '') {
+  // 兼容旧调用：同步写设置面板 + 控制台；正式状态走 updateStatus
   const el = document.querySelector('#fish_tts_status');
   if (el) { el.textContent = msg; el.className = 'fish-tts-status ' + type; }
   if (msg) console.log('[Fish Audio TTS]', msg);
@@ -195,7 +308,7 @@ function errorMessage(status) {
   return `合成失败（HTTP ${status}），请稍后再试。`;
 }
 
-async function synthesize(text) {
+async function synthesize(text, signal) {
   const s = getSettings();
   if (!s.apiKey) throw new Error('还没填 API Key：请到扩展设置里填 Fish Audio 的 API Key。');
   const body = { text, format: s.format || 'mp3' };
@@ -206,6 +319,7 @@ async function synthesize(text) {
   // 注意：s3-pro-free 不要带 latency 参数，这里全程不传 latency
   const res = await fetch(API_URL, {
     method: 'POST',
+    signal,
     headers: {
       'Authorization': `Bearer ${s.apiKey.trim()}`,
       'Content-Type': 'application/json',
@@ -217,7 +331,7 @@ async function synthesize(text) {
   return await res.blob();
 }
 
-function playBlob(blob) {
+function playBlob(blob, seq) {
   return new Promise((resolve, reject) => {
     stopAudio(false);
     lastBlob = blob;
@@ -241,28 +355,53 @@ function stopAudio(clearQueue = true) {
   if (currentObjectUrl) { URL.revokeObjectURL(currentObjectUrl); currentObjectUrl = null; }
 }
 
-async function speak(rawText) {
+async function speak(rawText, messageId = null) {
   const text = cleanText(rawText);
   if (!text) return;
-  if (isPlayingQueue) stopAudio(true);
-  // 等上一队列退出
-  await new Promise(r => setTimeout(r, 60));
+  // 新消息先停掉上一条还在生成/播放的音频，状态切到新消息
+  cancelCurrent('新消息开始合成');
+  const mySeq = speakSeq;
   stopRequested = false; isPlayingQueue = true; lastText = text;
+  currentMessageId = messageId; currentRawText = rawText;
+  currentAbort = (typeof AbortController!=='undefined') ? new AbortController() : null;
+  const recPrev = messageId!=null ? (messageState.get(messageId)||{}) : {};
+  if (messageId!=null) messageState.set(messageId, {...recPrev, state:'generating', rawText, text, blob: recPrev.blob||null});
+  updateStatus('generating', { text, preview: preview30(text), messageId });
+  toast('info', '正在生成语音…');
+  if (messageId!=null) ensureMsgIcon(messageId);
   try {
     const chunks = splitText(text);
-    for (const chunk of chunks) {
-      if (stopRequested) break;
-      setStatus(`正在合成（${chunks.indexOf(chunk) + 1}/${chunks.length}）…`);
-      const blob = await synthesize(chunk);
-      if (stopRequested) break;
+    let lastPlayedBlob = null;
+    for (let idx=0; idx<chunks.length; idx++) {
+      const chunk = chunks[idx];
+      if (stopRequested || mySeq !== speakSeq) { console.log('[Fish Audio TTS] 合成已被新消息打断，停止旧队列 seq=', mySeq); break; }
+      updateStatus('generating', { text: chunk, preview: preview30(text), messageId });
+      setStatus(`正在合成（${idx + 1}/${chunks.length}）…`);
+      const blob = await synthesize(chunk, currentAbort ? currentAbort.signal : undefined);
+      if (stopRequested || mySeq !== speakSeq) break;
+      lastPlayedBlob = blob; lastBlob = blob;
+      if (messageId!=null) { const r=messageState.get(messageId)||{}; messageState.set(messageId, {...r, blob, text, rawText}); }
+      updateStatus('playing', { preview: preview30(text), messageId });
+      toast('info', '播放中');
       setStatus('正在播放…');
-      await playBlob(blob);
+      await playBlob(blob, mySeq);
+      if (mySeq !== speakSeq) break;
     }
-    if (!stopRequested) setStatus('播放完成', 'ok');
+    if (!stopRequested && mySeq === speakSeq) {
+      updateStatus('done', { preview: preview30(text), messageId });
+      toast('success', '播放完成');
+      setStatus('播放完成', 'ok');
+    } else if (mySeq === speakSeq && stopRequested) {
+      updateStatus('idle', { preview: preview30(text), messageId: null });
+    }
   } catch (e) {
-    setStatus(e.message || String(e), 'error');
-    if (typeof toastr !== 'undefined') toastr.error(e.message || String(e), 'Fish Audio TTS');
-  } finally { isPlayingQueue = false; }
+    if (e && (e.name==='AbortError')) { console.log('[Fish Audio TTS] 合成请求已取消（被新消息打断）'); return; }
+    if (mySeq !== speakSeq) { console.log('[Fish Audio TTS] 旧队列失败已忽略（已被新消息取代）', e); return; }
+    const reason = e.message || String(e);
+    updateStatus('error', { error: reason, preview: preview30(text), messageId });
+    setStatus(reason, 'error');
+    toast('error', '生成失败：' + reason);
+  } finally { if (mySeq===speakSeq) isPlayingQueue = false; }
 }
 
 // ---- 事件：角色回复自动朗读 ----
@@ -281,7 +420,7 @@ function handleMessage(messageId) {
   spokenKeys.add(key);
   // 只保留最近 100 条去重记录
   if (spokenKeys.size > 100) spokenKeys.delete(spokenKeys.values().next().value);
-  speak(msg.mes);
+  speak(msg.mes, messageId);
 }
 
 function bindEvents() {
@@ -329,10 +468,10 @@ function bindSettingsUI() {
   $('#fish_tts_only_character').on('change', function () { s.onlyCharacter = $(this).prop('checked'); save(); });
   $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
   $('#fish_tts_test_btn').on('click', () => speak('你好，我是 Fish Audio 语音测试。[excited] 很高兴认识你！'));
-  $('#fish_tts_stop_btn').on('click', () => { stopAudio(true); setStatus('已停止播放'); });
+  $('#fish_tts_stop_btn').on('click', () => { cancelCurrent('用户点击停止播放'); stopAudio(true); updateStatus('idle',{messageId:null}); setStatus('已停止播放'); toast('info','已停止播放'); });
   $('#fish_tts_replay_btn').on('click', async () => {
     if (lastBlob) { stopRequested = false; try { await playBlob(lastBlob); } catch (e) { setStatus(e.message, 'error'); } }
-    else if (lastText) speak(lastText);
+    else if (lastText) speak(lastText, currentMessageId);
     else setStatus('还没有可重播的内容');
   });
 }
@@ -352,5 +491,7 @@ jQuery(async () => {
   loadSettingsUI();
   bindSettingsUI();
   bindEvents();
-  console.log('[Fish Audio TTS] 已加载');
+  updateStatus('idle', { preview: '', messageId: null });
+  ensureFloatBar();
+  console.log('[Fish Audio TTS] 已加载 v1.2.0');
 });
