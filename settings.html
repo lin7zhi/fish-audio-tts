@@ -48,6 +48,12 @@
         <span>只读角色消息（不读用户消息）</span>
       </label>
 
+      <label class="checkbox_label">
+        <input id="fish_tts_auto_emotion" type="checkbox" checked />
+        <span>自动识别情绪（把动作和关键词转成 Fish 情绪标签）</span>
+      </label>
+      <small>默认开。开着时：*轻笑*、（叹气）这类动作里的情绪词会转成 [laughing]、[sighing] 等标签，整段没标签时按关键词在句首补一个。关了就只保留原文自带的方括号标签。正文里独立的 user 会自动换成你当前的人设名再读。</small>
+
       <div class="fish-tts-actions">
         <button id="fish_tts_test_btn" class="menu_button">测试朗读</button>
         <button id="fish_tts_stop_btn" class="menu_button">停止播放</button>

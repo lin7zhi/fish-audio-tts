@@ -12,6 +12,7 @@ const defaultSettings = {
   speed: 1.0,
   autoplay: true,
   onlyCharacter: true,
+  autoEmotion: true,
 };
 
 let currentAudio = null;
@@ -41,6 +42,63 @@ function setStatus(msg, type = '') {
   if (msg) console.log('[Fish Audio TTS]', msg);
 }
 
+// ---- 人设名替换：正文里独立的 user 换成当前人设名（name1）----
+function getUserName() {
+  try {
+    const ctx = SillyTavern.getContext();
+    return String((ctx && ctx.name1) || '').trim();
+  } catch (_) { return ''; }
+}
+function replaceUserName(raw) {
+  if (!raw) return '';
+  const name1 = getUserName();
+  let text = String(raw);
+  if (!name1) return text;
+  // 先处理行首说话人标签：user: / user： -> 人设名：
+  text = text.replace(/^[ \t]*user\s*[:：]/gim, `${name1}：`);
+  // 再处理正文中独立的 user（不区分大小写），\b 保证不动 username 这类词
+  text = text.replace(/\buser\b/gi, name1);
+  return text;
+}
+
+// ---- 情绪识别：动作 / 关键词 -> Fish 方括号标签 ----
+// Fish 本身没有单独的情绪识别接口，情绪靠方括号标签和文本语义推断，
+// 这里是插件把动作描写和关键词转成标签，再交给 Fish 合成。
+const EMOTION_RULES = [
+  { tag: 'laughing', keywords: ['哈哈', '轻笑', '大笑', '笑出声', 'chuckling', 'giggling', 'laughing', '笑'] },
+  { tag: 'crying', keywords: ['哽咽', '哭泣', '抽泣', 'sobbing', 'crying', '哭'] },
+  { tag: 'whispering', keywords: ['小声说', '悄悄说', '小声', '低声', '耳语', 'whispering'] },
+  { tag: 'sighing', keywords: ['叹气', '叹息', 'sighing'] },
+  { tag: 'angry', keywords: ['生气', '愤怒', '恼怒', 'angry', '怒'] },
+  { tag: 'excited', keywords: ['兴奋', '激动', '开心', '高兴', 'excited'] },
+];
+// 整段无标签时的兜底判断顺序（按需求给定顺序）
+const FALLBACK_RULES = [
+  { tag: 'laughing', keywords: ['哈哈', '笑'] },
+  { tag: 'crying', keywords: ['哭', '哽咽'] },
+  { tag: 'whispering', keywords: ['小声', '低声'] },
+  { tag: 'sighing', keywords: ['叹气'] },
+  { tag: 'angry', keywords: ['生气', '怒'] },
+  { tag: 'excited', keywords: ['兴奋', '开心'] },
+];
+function detectEmotionTag(text) {
+  if (!text) return '';
+  const lower = String(text).toLowerCase();
+  for (const rule of EMOTION_RULES) {
+    for (const kw of rule.keywords) {
+      if (lower.includes(kw.trim().toLowerCase())) return rule.tag;
+    }
+  }
+  return '';
+}
+function detectFallbackTag(text) {
+  if (!text) return '';
+  for (const rule of FALLBACK_RULES) {
+    if (rule.keywords.some(kw => String(text).includes(kw))) return rule.tag;
+  }
+  return '';
+}
+
 // ---- 文本清理：保留 Fish 情感标签，去掉 Markdown / 动作描写 ----
 const FISH_TAGS = [
 'excited','laughing','laughing out loud','whispering','break','angry','sad',
@@ -50,7 +108,10 @@ const FISH_TAGS = [
 ];
 function cleanText(raw) {
 if (!raw) return '';
-let text = String(raw);
+let autoEmotion = true;
+try { autoEmotion = getSettings().autoEmotion !== false; } catch (_) {}
+let hasEmotionTag = false;
+let text = replaceUserName(String(raw));
 // 1. 保护 Fish 标签
 const saved = [];
 text = text.replace(/\[([a-zA-Z][a-zA-Z\s]{0,30})\]/g, (m, inner) => {
@@ -71,14 +132,43 @@ text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
 text = text.replace(/^#{1,6}\s+/gm, '');
 text = text.replace(/^\s*[-*+]\s+/gm, '');
 text = text.replace(/^\s*>\s?/gm, '');
+// 4b. 情绪识别：*动作* 和（动作）里的情绪词转成 Fish 标签，不要直接删掉
+// 例如 *轻笑* / *哈哈* -> [laughing]，*叹气* -> [sighing]，*小声说* -> [whispering]
+if (autoEmotion) {
+  const convertAction = (inner) => {
+    const tag = detectEmotionTag(inner);
+    if (tag) { hasEmotionTag = true; return ` [${tag}] `; }
+    return null;
+  };
+  text = text.replace(/\*([^*\n]{1,80})\*/g, (m, inner) => {
+    const converted = convertAction(inner);
+    return converted !== null ? converted : m;
+  });
+  text = text.replace(/（([^）]{1,80})）/g, (m, inner) => {
+    const converted = convertAction(inner);
+    return converted !== null ? converted : ' ';
+  });
+  text = text.replace(/\(([^)\n]{1,80})\)/g, (m, inner) => {
+    const converted = convertAction(inner);
+    return converted !== null ? converted : ' ';
+  });
+}
 text = text.replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1');
-// 5. *动作* / _动作_ 残余星号段
+// 5. *动作* / _动作_ 残余星号段（无情绪词的动作仍去掉）
 text = text.replace(/\*[^*\n]{1,80}\*/g, ' ');
-// 6. 括号动作：（……）、(……)、，常见动作/心理描写
+// 6. 括号动作：（……）、(……)，常见动作/心理描写（无情绪词时去掉）
 text = text.replace(/（[^）]{1,80}）/g, ' ');
 text = text.replace(/\([^)\n]{1,80}\)/g, ' ');
 // 7. 恢复 Fish 标签
+if (saved.length) hasEmotionTag = true;
 text = text.replace(/\uE000(\d+)\uE001/g, (_, i) => saved[Number(i)] || '');
+// 7b. 已转出的标签也算有标签
+if (/\[ *(laughing|crying|whispering|sighing|angry|excited) *\]/i.test(text)) hasEmotionTag = true;
+// 7c. 整段没有任何情绪标签时，按关键词自动判断一个贴在句首
+if (autoEmotion && !hasEmotionTag) {
+  const fallback = detectFallbackTag(text);
+  if (fallback) text = `[${fallback}] ` + text.trimStart();
+}
 // 8. 多余空白
 text = text.replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
 return text;
@@ -218,6 +308,7 @@ function loadSettingsUI() {
   $('#fish_tts_speed_value').text(Number(s.speed || 1).toFixed(1));
   $('#fish_tts_autoplay').prop('checked', !!s.autoplay);
   $('#fish_tts_only_character').prop('checked', !!s.onlyCharacter);
+  $('#fish_tts_auto_emotion').prop('checked', s.autoEmotion !== false);
   $('#fish_tts_paid_warning').toggle(s.model === 's3-pro');
 }
 
@@ -236,6 +327,7 @@ function bindSettingsUI() {
   });
   $('#fish_tts_autoplay').on('change', function () { s.autoplay = $(this).prop('checked'); save(); });
   $('#fish_tts_only_character').on('change', function () { s.onlyCharacter = $(this).prop('checked'); save(); });
+  $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
   $('#fish_tts_test_btn').on('click', () => speak('你好，我是 Fish Audio 语音测试。[excited] 很高兴认识你！'));
   $('#fish_tts_stop_btn').on('click', () => { stopAudio(true); setStatus('已停止播放'); });
   $('#fish_tts_replay_btn').on('click', async () => {
