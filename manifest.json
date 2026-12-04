@@ -1,12 +1,12 @@
 {
   "author": "Muse / code",
   "css": "style.css",
-  "description": "使用 Fish Audio S3 Pro / S3 Pro Free 将角色回复自动合成为语音并播放，支持多音声保存切换、可拖动悬浮窗、暂停/停止/手动生成/快进后退10秒，合成前整块去掉思维链，带状态面板、浮动状态条和消息喇叭状态",
+  "description": "使用 Fish Audio S3 Pro / S3 Pro Free 将角色回复自动合成为语音并播放，支持常驻可收起悬浮窗、多音声保存切换、暂停/停止/手动生成/快进后退10秒，合成前整块去掉思维链，带状态面板和消息喇叭状态",
   "display_name": "Fish Audio TTS",
   "homePage": "https://fish.audio",
   "js": "index.js",
   "loading_order": 100,
   "optional": [],
   "requires": [],
-  "version": "1.4.0"
+  "version": "1.5.0"
 }
