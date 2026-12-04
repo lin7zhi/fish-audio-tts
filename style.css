@@ -85,21 +85,38 @@
 }
 .fish-tts-think-title { font-weight: 700; margin-bottom: 6px; }
 .fish-tts-msg-btn[data-state="skipped"] { color: #999; }
-/* 浮动状态条 */
+/* 我的音声 + 播放控制 v1.4.0 */
+.fish-tts-voices-panel, .fish-tts-controls-panel {
+  margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid rgba(127,127,127,0.35); background: rgba(127,127,127,0.08);
+}
+.fish-tts-voices-title, .fish-tts-controls-title { font-weight: 700; margin-bottom: 6px; }
+.fish-tts-voice-list { margin-top: 8px; font-size: 0.92em; }
+.fish-tts-voice-item { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 8px; border-radius: 8px; background: rgba(127,127,127,0.10); margin-top: 6px; word-break: break-all; }
+.fish-tts-voice-item button { flex: 0 0 auto; }
+.fish-tts-badge-paused { color: #ffd166; border-color: rgba(255,209,102,0.6); background: rgba(255,209,102,0.12); }
+/* 浮动状态条 v1.4.0：可拖动 + 播放控制 */
 #fish-tts-float {
   position: fixed; right: 16px; bottom: 16px; z-index: 9999;
-  display: none; align-items: center; gap: 8px;
-  max-width: min(360px, calc(100vw - 32px));
-  padding: 9px 12px; border-radius: 999px;
+  display: none; align-items: center; gap: 6px; flex-wrap: wrap;
+  max-width: min(520px, calc(100vw - 16px));
+  padding: 8px 10px; border-radius: 14px;
   background: rgba(20,20,20,0.92); color: #fff;
   border: 1px solid rgba(255,255,255,0.22);
   box-shadow: 0 6px 24px rgba(0,0,0,0.35);
-  font-size: 13px; line-height: 1.35; cursor: pointer;
+  font-size: 13px; line-height: 1.35;
 }
 #fish-tts-float.fish-tts-float-show { display: inline-flex; }
 #fish-tts-float.fish-tts-float-error { background: rgba(90,18,18,0.95); border-color: rgba(255,123,123,0.7); }
 #fish-tts-float.fish-tts-float-playing { background: rgba(14,70,32,0.95); }
-#fish-tts-float .fish-tts-float-close { opacity: 0.7; margin-left: 2px; }
+#fish-tts-float.fish-tts-float-paused { background: rgba(80,62,10,0.95); }
+#fish-tts-float .fish-tts-float-close { opacity: 0.7; margin-left: 2px; cursor: pointer; background: none; border: none; color: inherit; font-size: 15px; padding: 2px 4px; }
+.fish-tts-drag-handle { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; opacity: 0.85; padding: 4px 6px; font-size: 15px; line-height: 1; flex: 0 0 auto; }
+.fish-tts-drag-handle:active { cursor: grabbing; }
+.fish-tts-float-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.fish-tts-float-btn { cursor: pointer; background: rgba(255,255,255,0.14); color: #fff; border: 1px solid rgba(255,255,255,0.25); border-radius: 999px; padding: 3px 8px; font-size: 12px; line-height: 1.4; white-space: nowrap; }
+.fish-tts-float-btn:hover { background: rgba(255,255,255,0.25); }
+.fish-tts-float-time { font-variant-numeric: tabular-nums; opacity: 0.9; white-space: nowrap; font-size: 12px; }
 .fish-tts-spinner {
   width: 14px; height: 14px; flex: 0 0 14px; border-radius: 50%;
   border: 2px solid rgba(255,255,255,0.35); border-top-color: #fff;

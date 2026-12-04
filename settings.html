@@ -24,6 +24,24 @@
       <input id="fish_tts_reference_id" type="text" class="text_pole" placeholder="例如：音色 ID，留空则用默认音色" />
       <small>在 fish.audio 音色库里复制你想用的音色 ID。</small>
 
+      <div class="fish-tts-voices-panel">
+        <div class="fish-tts-voices-title">我的音声</div>
+        <small>把当前填好的 reference_id + 模型保存成一个音声，起个名字存着。之后切换时直接在下面下拉里点一下就行，不用重新去库里找、不用重新填 reference_id。音声保存在酒馆的 extensionSettings 里，跟着设置走，至少可以存 10 个。</small>
+        <label for="fish_tts_saved_voices" style="margin-top:10px;">已保存的音声（点下拉切换）</label>
+        <select id="fish_tts_saved_voices" class="text_pole">
+          <option value="">— 还没有保存的音声 —</option>
+        </select>
+        <label for="fish_tts_voice_name" style="margin-top:10px;">音声名字</label>
+        <input id="fish_tts_voice_name" type="text" class="text_pole" placeholder="例如：温柔姐姐 / 默认音色" />
+        <small>保存时用这个名字；改名时先在下拉里选中要改的音声，再在这里输入新名字，点「改名」。</small>
+        <div class="fish-tts-actions">
+          <button id="fish_tts_save_voice_btn" class="menu_button" type="button">保存当前音声</button>
+          <button id="fish_tts_rename_voice_btn" class="menu_button" type="button">改名</button>
+          <button id="fish_tts_delete_voice_btn" class="menu_button" type="button">删除选中音声</button>
+        </div>
+        <div id="fish_tts_voice_list" class="fish-tts-voice-list"></div>
+      </div>
+
       <div class="fish-tts-row">
         <div>
           <label for="fish_tts_format">格式</label>
@@ -66,6 +84,22 @@
         <button id="fish_tts_test_btn" class="menu_button">测试朗读</button>
         <button id="fish_tts_stop_btn" class="menu_button">停止播放</button>
         <button id="fish_tts_replay_btn" class="menu_button">重播上一段</button>
+      </div>
+
+      <div class="fish-tts-controls-panel">
+        <div class="fish-tts-controls-title">播放控制</div>
+        <div class="fish-tts-actions">
+          <button id="fish_tts_pause_btn" class="menu_button" type="button">暂停 / 继续</button>
+          <button id="fish_tts_stop_gen_btn" class="menu_button" type="button">停止生成</button>
+          <button id="fish_tts_manual_btn" class="menu_button" type="button">手动生成</button>
+          <button id="fish_tts_back10_btn" class="menu_button" type="button">后退 10 秒</button>
+          <button id="fish_tts_fwd10_btn" class="menu_button" type="button">快进 10 秒</button>
+        </div>
+        <div class="fish-tts-status-row">
+          <span class="fish-tts-status-label">播放进度</span>
+          <span id="fish_tts_progress" class="fish-tts-status-value">0:00 / 0:00</span>
+        </div>
+        <small>暂停：暂停当前音频，再点一次继续播放。停止生成：取消正在生成的请求并停掉播放，状态回到空闲。手动生成：立刻合成最后一条角色消息，不用等自动触发。后退 / 快进：当前音频时间 ∓ / ± 10 秒，超出开头或结尾会自动停在 0 或结尾。右下角悬浮窗里也有同一套按钮。</small>
       </div>
 
       <div class="fish-tts-status-panel" id="fish_tts_status_panel" aria-live="polite">

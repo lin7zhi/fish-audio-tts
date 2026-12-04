@@ -1,5 +1,6 @@
-// Fish Audio TTS - SillyTavern Extension v1.3.0
+// Fish Audio TTS - SillyTavern Extension v1.4.0
 // 角色回复自动调用 Fish Audio 合成语音并播放
+// v1.4.0: 多音声保存切换 / 悬浮窗可拖动并记住位置 / 暂停继续、停止生成、手动生成、快进后退10秒+进度时间
 // v1.3.0: 思维链不读 — 合成前整块删除 <think> 等推理/隐藏块，只剩思维链时跳过不合成
 // v1.2.0: 状态反馈 — 设置面板状态区 / toastr / 右下角浮动条 / 消息旁喇叭图标 / 新消息打断旧音频
 const extensionName = 'fish-audio-tts';
@@ -16,6 +17,9 @@ const defaultSettings = {
   onlyCharacter: true,
   autoEmotion: true,
   customStripTags: '',
+  savedVoices: [],
+  selectedVoiceId: '',
+  floatPos: null,
 };
 
 let currentAudio = null;
@@ -31,7 +35,9 @@ let currentAbort = null;
 let currentMessageId = null;
 let currentRawText = '';
 let floatHideTimer = null;
-const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', error: '生成失败', done: '已完成', skipped: '已跳过：只有思维链，无正文可读' };
+const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', paused: '已暂停', error: '生成失败', done: '已完成', skipped: '已跳过：只有思维链，无正文可读' };
+let isPaused = false;
+let progressTimer = null;
 let currentStatus = { status: 'idle', label: '空闲', preview: '', time: '', error: '', messageId: null };
 const messageState = new Map(); // messageId -> {state, rawText, blob, text}
 function fmtTime(d){ try{ return new Date(d||Date.now()).toLocaleString(); }catch(_){ return ''; } }
@@ -46,20 +52,91 @@ function toast(kind, msg, title='Fish Audio TTS'){
     else toastr.info(msg,title,opts);
   }catch(_){}
 }
+function applyFloatPos(el){
+  try{
+    const pos=getSettings().floatPos;
+    if(pos && typeof pos.left==='number' && typeof pos.top==='number'){
+      const maxL=Math.max(0,window.innerWidth-el.offsetWidth);
+      const maxT=Math.max(0,window.innerHeight-el.offsetHeight);
+      el.style.left=Math.min(Math.max(0,pos.left),maxL||pos.left)+'px';
+      el.style.top=Math.min(Math.max(0,pos.top),maxT||pos.top)+'px';
+      el.style.right='auto'; el.style.bottom='auto';
+    }
+  }catch(_){}
+}
+function saveFloatPos(el){
+  try{
+    const r=el.getBoundingClientRect();
+    const s=getSettings(); s.floatPos={left:Math.round(r.left),top:Math.round(r.top)};
+    const ctx=SillyTavern.getContext(); if(ctx&&ctx.saveSettingsDebounced) ctx.saveSettingsDebounced();
+  }catch(_){}
+}
+function bindFloatDrag(el){
+  const handle=el.querySelector('.fish-tts-drag-handle'); if(!handle||handle.dataset.bound) return; handle.dataset.bound='1';
+  let drag=null;
+  const onDown=(e)=>{
+    // 只从把手开始拖，避免误触里面的按钮
+    const pt=e.touches?e.touches[0]:e;
+    const r=el.getBoundingClientRect();
+    drag={dx:pt.clientX-r.left,dy:pt.clientY-r.top};
+    el.style.left=r.left+'px'; el.style.top=r.top+'px'; el.style.right='auto'; el.style.bottom='auto';
+    if(e.preventDefault) e.preventDefault();
+  };
+  const onMove=(e)=>{
+    if(!drag) return;
+    const pt=e.touches?e.touches[0]:e;
+    let L=pt.clientX-drag.dx, T=pt.clientY-drag.dy;
+    L=Math.min(Math.max(0,L),Math.max(0,window.innerWidth-el.offsetWidth));
+    T=Math.min(Math.max(0,T),Math.max(0,window.innerHeight-el.offsetHeight));
+    el.style.left=L+'px'; el.style.top=T+'px';
+    if(e.preventDefault) e.preventDefault();
+  };
+  const onUp=()=>{ if(drag){ drag=null; saveFloatPos(el); } };
+  handle.addEventListener('mousedown',onDown);
+  handle.addEventListener('touchstart',onDown,{passive:false});
+  window.addEventListener('mousemove',onMove);
+  window.addEventListener('touchmove',onMove,{passive:false});
+  window.addEventListener('mouseup',onUp);
+  window.addEventListener('touchend',onUp);
+}
 function ensureFloatBar(){
   let el=document.querySelector('#fish-tts-float');
   if(el) return el;
-  el=document.createElement('div'); el.id='fish-tts-float'; el.title='点击关闭';
-  el.innerHTML='<span class="fish-tts-float-icon"></span><span class="fish-tts-float-text"></span><span class="fish-tts-float-close">×</span>';
-  el.addEventListener('click',()=>{ el.classList.remove('fish-tts-float-show'); console.log('[Fish Audio TTS] 浮动状态条已关闭', currentStatus); });
-  document.body.appendChild(el); return el;
+  el=document.createElement('div'); el.id='fish-tts-float';
+  el.innerHTML='<span class="fish-tts-drag-handle" title="按住拖动移动位置">⠿</span>'
+    +'<span class="fish-tts-float-icon"></span><span class="fish-tts-float-text"></span>'
+    +'<span class="fish-tts-float-time">0:00 / 0:00</span>'
+    +'<span class="fish-tts-float-controls">'
+    +'<button type="button" class="fish-tts-float-btn" data-act="back10" title="后退 10 秒">⏪10</button>'
+    +'<button type="button" class="fish-tts-float-btn" data-act="pause" title="暂停 / 继续">⏸ 暂停</button>'
+    +'<button type="button" class="fish-tts-float-btn" data-act="fwd10" title="快进 10 秒">10⏩</button>'
+    +'<button type="button" class="fish-tts-float-btn" data-act="stopgen" title="停止生成">⏹ 停止</button>'
+    +'<button type="button" class="fish-tts-float-btn" data-act="manual" title="手动生成最后一条角色消息">▶ 生成</button>'
+    +'</span>'
+    +'<button type="button" class="fish-tts-float-close" title="关闭">×</button>';
+  el.querySelector('.fish-tts-float-close').addEventListener('click',(ev)=>{ ev.stopPropagation(); el.classList.remove('fish-tts-float-show'); });
+  el.querySelectorAll('.fish-tts-float-btn').forEach(btn=>{
+    btn.addEventListener('click',(ev)=>{ ev.stopPropagation(); const act=btn.dataset.act;
+      if(act==='pause') pauseResume();
+      else if(act==='stopgen') stopGeneration();
+      else if(act==='manual') manualGenerate();
+      else if(act==='back10') seekBy(-10);
+      else if(act==='fwd10') seekBy(10);
+    });
+  });
+  document.body.appendChild(el);
+  bindFloatDrag(el);
+  requestAnimationFrame(()=>applyFloatPos(el));
+  return el;
 }
 function renderFloatBar(){
   const el=ensureFloatBar(); if(!el) return;
   const icon=el.querySelector('.fish-tts-float-icon'); const txt=el.querySelector('.fish-tts-float-text');
-  el.classList.remove('fish-tts-float-error','fish-tts-float-playing');
+  el.classList.remove('fish-tts-float-error','fish-tts-float-playing','fish-tts-float-paused');
+  const pauseBtn=el.querySelector('[data-act="pause"]'); if(pauseBtn) pauseBtn.textContent=isPaused?'▶ 继续':'⏸ 暂停';
   if(currentStatus.status==='generating'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='<span class="fish-tts-spinner"></span>'; txt.textContent='正在生成语音…'; }
   else if(currentStatus.status==='playing'){ el.classList.add('fish-tts-float-show','fish-tts-float-playing'); icon.innerHTML='🔊'; txt.textContent='播放中'; }
+  else if(currentStatus.status==='paused'){ el.classList.add('fish-tts-float-show','fish-tts-float-paused'); icon.innerHTML='⏸'; txt.textContent='已暂停'; }
   else if(currentStatus.status==='error'){ el.classList.add('fish-tts-float-show','fish-tts-float-error'); icon.innerHTML='⚠'; txt.textContent='生成失败：'+(currentStatus.error||'未知错误'); }
   else if(currentStatus.status==='done'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='✓'; txt.textContent='已完成'; clearTimeout(floatHideTimer); floatHideTimer=setTimeout(()=>el.classList.remove('fish-tts-float-show'),3000); }
   else if(currentStatus.status==='skipped'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='⊘'; txt.textContent='已跳过：只有思维链，无正文可读'; clearTimeout(floatHideTimer); floatHideTimer=setTimeout(()=>el.classList.remove('fish-tts-float-show'),3000); }
@@ -127,18 +204,145 @@ function updateStatus(status, opts={}){
   if(opts.messageId!==undefined && opts.messageId!==null){
     if(status==='generating') setMsgIconState(opts.messageId,'generating');
     else if(status==='playing') setMsgIconState(opts.messageId,'playing');
+    else if(status==='paused') setMsgIconState(opts.messageId,'playing');
     else if(status==='error') setMsgIconState(opts.messageId,'error');
     else if(status==='done') setMsgIconState(opts.messageId,'done');
     else if(status==='skipped') setMsgIconState(opts.messageId,'skipped');
   }
 }
 function cancelCurrent(reason){
-  speakSeq++; stopRequested=true;
+  speakSeq++; stopRequested=true; isPaused=false;
   try{ if(currentAbort) currentAbort.abort(); }catch(_){}
   currentAbort=null; stopAudio(false);
   console.log('[Fish Audio TTS] 已打断上一条', reason||'');
 }
 
+
+// ---- v1.4.0 我的音声：多保存 / 切换 / 改名 / 删除 ----
+function getSavedVoices(){ try{ const v=getSettings().savedVoices; return Array.isArray(v)?v:[]; }catch(_){ return []; } }
+function persistSettings(){ try{ const ctx=SillyTavern.getContext(); if(ctx&&ctx.saveSettingsDebounced) ctx.saveSettingsDebounced(); }catch(_){} }
+function renderVoiceUI(){
+  const list=getSavedVoices();
+  const sel=document.querySelector('#fish_tts_saved_voices');
+  const curId=(getSettings().selectedVoiceId||'');
+  if(sel){
+    sel.innerHTML='';
+    if(!list.length){ const o=document.createElement('option'); o.value=''; o.textContent='— 还没有保存的音声 —'; sel.appendChild(o); }
+    else { const ph=document.createElement('option'); ph.value=''; ph.textContent='— 选择一个音声切换 —'; sel.appendChild(ph);
+      list.forEach(v=>{ const o=document.createElement('option'); o.value=v.id; o.textContent=v.name+'（'+(v.model||'s3-pro-free')+'）'; sel.appendChild(o); });
+      if(curId && list.some(v=>v.id===curId)) sel.value=curId;
+    }
+  }
+  const box=document.querySelector('#fish_tts_voice_list');
+  if(box){
+    box.innerHTML='';
+    if(!list.length){ box.innerHTML='<small>还没有保存的音声。先填好 reference_id 和模型，起个名字，点「保存当前音声」。</small>'; }
+    else list.forEach(v=>{
+      const row=document.createElement('div'); row.className='fish-tts-voice-item';
+      const info=document.createElement('span'); info.textContent=v.name+' · '+(v.model||'')+' · '+((v.referenceId||'').slice(0,18)||'默认音色');
+      const btn=document.createElement('button'); btn.type='button'; btn.className='menu_button'; btn.textContent='使用';
+      btn.addEventListener('click',()=>applyVoice(v.id));
+      row.appendChild(info); row.appendChild(btn); box.appendChild(row);
+    });
+  }
+}
+function applyVoice(id){
+  const v=getSavedVoices().find(x=>x.id===id); if(!v) return;
+  const s=getSettings(); s.referenceId=v.referenceId||''; s.model=v.model||'s3-pro-free'; s.selectedVoiceId=v.id; persistSettings();
+  const ref=document.querySelector('#fish_tts_reference_id'); if(ref) ref.value=s.referenceId;
+  const mdl=document.querySelector('#fish_tts_model'); if(mdl) mdl.value=s.model;
+  const warn=document.querySelector('#fish_tts_paid_warning'); if(warn) warn.style.display=(s.model==='s3-pro')?'block':'none';
+  const nameEl=document.querySelector('#fish_tts_voice_name'); if(nameEl) nameEl.value=v.name||'';
+  renderVoiceUI(); toast('success','已切换音声：'+v.name); console.log('[Fish Audio TTS] 已切换音声', v);
+}
+function saveCurrentVoice(){
+  const s=getSettings();
+  const nameEl=document.querySelector('#fish_tts_voice_name');
+  let name=nameEl?String(nameEl.value||'').trim():'';
+  const refId=String(s.referenceId||'').trim(); const model=s.model||'s3-pro-free';
+  if(!name) name=refId?('音声 '+refId.slice(0,8)):'默认音色';
+  const list=getSavedVoices();
+  const existing=list.find(v=>v.referenceId===refId && v.model===model);
+  if(existing){ existing.name=name; s.selectedVoiceId=existing.id; }
+  else {
+    const v={id:'v'+Date.now().toString(36)+Math.floor(Math.random()*999), name, referenceId:refId, model};
+    list.push(v); s.selectedVoiceId=v.id;
+  }
+  s.savedVoices=list; persistSettings(); renderVoiceUI();
+  toast('success','已保存音声：'+name+'（共 '+list.length+' 个）');
+}
+function renameSelectedVoice(){
+  const sel=document.querySelector('#fish_tts_saved_voices');
+  const id=(sel&&sel.value)||getSettings().selectedVoiceId||'';
+  const list=getSavedVoices(); const v=list.find(x=>x.id===id);
+  if(!v){ toast('warning','请先在下拉里选中要改名的音声'); return; }
+  const nameEl=document.querySelector('#fish_tts_voice_name');
+  let name=nameEl?String(nameEl.value||'').trim():'';
+  if(!name){ try{ name=String(window.prompt('输入新名字', v.name)||'').trim(); }catch(_){} }
+  if(!name) return;
+  v.name=name; getSettings().savedVoices=list; persistSettings(); renderVoiceUI(); toast('success','已改名：'+name);
+}
+function deleteSelectedVoice(){
+  const sel=document.querySelector('#fish_tts_saved_voices');
+  const id=(sel&&sel.value)||getSettings().selectedVoiceId||'';
+  const list=getSavedVoices(); const idx=list.findIndex(x=>x.id===id);
+  if(idx<0){ toast('warning','请先在下拉里选中要删除的音声'); return; }
+  const removed=list.splice(idx,1)[0];
+  const s=getSettings(); s.savedVoices=list; if(s.selectedVoiceId===id) s.selectedVoiceId='';
+  persistSettings(); renderVoiceUI(); toast('info','已删除音声：'+(removed?removed.name:''));
+}
+// ---- v1.4.0 播放控制：暂停/继续、停止生成、手动生成、±10秒 ----
+function formatClock(sec){
+  if(!isFinite(sec)||sec==null||sec<0) sec=0; sec=Math.floor(sec);
+  return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
+}
+function updateProgressDisplay(){
+  let cur=0, dur=0;
+  if(currentAudio){ try{ cur=currentAudio.currentTime||0; dur=currentAudio.duration||0; }catch(_){} }
+  const txt=formatClock(cur)+' / '+formatClock(dur);
+  const el=document.querySelector('#fish_tts_progress'); if(el) el.textContent=txt;
+  const ft=document.querySelector('.fish-tts-float-time'); if(ft) ft.textContent=txt;
+  const pb=document.querySelector('#fish_tts_pause_btn'); if(pb) pb.textContent=isPaused?'继续播放':'暂停 / 继续';
+}
+function startProgressTimer(){
+  stopProgressTimer();
+  progressTimer=setInterval(updateProgressDisplay,250); updateProgressDisplay();
+}
+function stopProgressTimer(){ if(progressTimer){ clearInterval(progressTimer); progressTimer=null; } }
+function pauseResume(){
+  if(!currentAudio){ toast('warning','现在没有正在播放的音频'); return; }
+  try{
+    if(currentAudio.paused){ currentAudio.play().catch(()=>{}); isPaused=false; updateStatus('playing',{preview:currentStatus.preview,messageId:currentMessageId}); }
+    else { currentAudio.pause(); isPaused=true; updateStatus('paused',{preview:currentStatus.preview,messageId:currentMessageId}); }
+  }catch(e){ console.warn('[Fish Audio TTS] 暂停/继续失败',e); }
+  updateProgressDisplay(); renderFloatBar();
+}
+function stopGeneration(){
+  cancelCurrent('用户点击停止生成');
+  stopAudio(true); isPaused=false; stopProgressTimer(); updateProgressDisplay();
+  updateStatus('idle',{preview:'',messageId:null}); setStatus('已停止生成'); toast('info','已停止生成');
+}
+function seekBy(delta){
+  if(!currentAudio){ toast('warning','现在没有可快进/后退的音频'); return; }
+  try{
+    const dur=isFinite(currentAudio.duration)?currentAudio.duration:0;
+    let nt=(currentAudio.currentTime||0)+Number(delta||0);
+    if(nt<0) nt=0; if(dur>0 && nt>dur) nt=dur;
+    currentAudio.currentTime=nt;
+  }catch(e){ console.warn('[Fish Audio TTS] 快进/后退失败',e); }
+  updateProgressDisplay();
+}
+function manualGenerate(){
+  try{
+    const ctx=SillyTavern.getContext(); const chat=ctx&&ctx.chat;
+    if(!chat||!chat.length){ toast('warning','还没有聊天消息可生成'); return; }
+    for(let i=chat.length-1;i>=0;i--){
+      const m=chat[i];
+      if(m && m.mes && !m.is_user && !m.is_system){ speak(m.mes, i); return; }
+    }
+    toast('warning','没有找到角色消息');
+  }catch(e){ toast('error','手动生成失败：'+(e.message||String(e))); }
+}
 
 function getSettings() {
   const { extensionSettings } = SillyTavern.getContext();
@@ -147,9 +351,10 @@ function getSettings() {
   }
   for (const k of Object.keys(defaultSettings)) {
     if (extensionSettings[extensionName][k] === undefined) {
-      extensionSettings[extensionName][k] = defaultSettings[k];
+      extensionSettings[extensionName][k] = Array.isArray(defaultSettings[k]) ? [] : defaultSettings[k];
     }
   }
+  if (!Array.isArray(extensionSettings[extensionName].savedVoices)) extensionSettings[extensionName].savedVoices = [];
   return extensionSettings[extensionName];
 }
 
@@ -400,18 +605,25 @@ function playBlob(blob, seq) {
     const s = getSettings();
     // prosody 已在请求里处理时可不再调速；保留 playbackRate 兜底
     if (!s.speed || Number(s.speed) === 1) currentAudio.playbackRate = 1;
-    currentAudio.onended = () => resolve();
-    currentAudio.onerror = () => reject(new Error('音频播放失败'));
+    isPaused = false;
+    currentAudio.onended = () => { isPaused=false; stopProgressTimer(); updateProgressDisplay(); resolve(); };
+    currentAudio.onerror = () => { stopProgressTimer(); reject(new Error('音频播放失败')); };
+    currentAudio.onpause = () => { if(currentAudio) { /* paused state handled by pauseResume */ } updateProgressDisplay(); };
+    currentAudio.ontimeupdate = () => updateProgressDisplay();
+    currentAudio.onloadedmetadata = () => updateProgressDisplay();
+    startProgressTimer();
     currentAudio.play().catch(reject);
   });
 }
 
 function stopAudio(clearQueue = true) {
   if (clearQueue) stopRequested = true;
+  isPaused = false; stopProgressTimer();
   if (currentAudio) {
     try { currentAudio.pause(); } catch (_) {}
     currentAudio = null;
   }
+  try { updateProgressDisplay(); } catch (_) {}
   if (currentObjectUrl) { URL.revokeObjectURL(currentObjectUrl); currentObjectUrl = null; }
 }
 
@@ -522,6 +734,8 @@ function loadSettingsUI() {
   $('#fish_tts_auto_emotion').prop('checked', s.autoEmotion !== false);
   $('#fish_tts_custom_strip_tags').val(s.customStripTags || '');
   $('#fish_tts_paid_warning').toggle(s.model === 's3-pro');
+  try { renderVoiceUI(); } catch (_) {}
+  try { updateProgressDisplay(); } catch (_) {}
 }
 
 function bindSettingsUI() {
@@ -541,6 +755,15 @@ function bindSettingsUI() {
   $('#fish_tts_only_character').on('change', function () { s.onlyCharacter = $(this).prop('checked'); save(); });
   $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
   $('#fish_tts_custom_strip_tags').on('input', function () { s.customStripTags = $(this).val(); save(); });
+  $('#fish_tts_saved_voices').on('change', function () { const id=$(this).val(); if(id) applyVoice(id); });
+  $('#fish_tts_save_voice_btn').on('click', () => saveCurrentVoice());
+  $('#fish_tts_rename_voice_btn').on('click', () => renameSelectedVoice());
+  $('#fish_tts_delete_voice_btn').on('click', () => deleteSelectedVoice());
+  $('#fish_tts_pause_btn').on('click', () => pauseResume());
+  $('#fish_tts_stop_gen_btn').on('click', () => stopGeneration());
+  $('#fish_tts_manual_btn').on('click', () => manualGenerate());
+  $('#fish_tts_back10_btn').on('click', () => seekBy(-10));
+  $('#fish_tts_fwd10_btn').on('click', () => seekBy(10));
   $('#fish_tts_test_btn').on('click', () => speak('你好，我是 Fish Audio 语音测试。[excited] 很高兴认识你！'));
   $('#fish_tts_stop_btn').on('click', () => { cancelCurrent('用户点击停止播放'); stopAudio(true); updateStatus('idle',{messageId:null}); setStatus('已停止播放'); toast('info','已停止播放'); });
   $('#fish_tts_replay_btn').on('click', async () => {
@@ -567,5 +790,5 @@ jQuery(async () => {
   bindEvents();
   updateStatus('idle', { preview: '', messageId: null });
   ensureFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v1.3.0');
+  console.log('[Fish Audio TTS] 已加载 v1.4.0');
 });
