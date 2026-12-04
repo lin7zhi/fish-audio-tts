@@ -1,0 +1,54 @@
+#fish_audio_tts_settings .fish-tts-desc {
+  opacity: 0.85;
+  font-size: 0.9em;
+  line-height: 1.5;
+}
+#fish_audio_tts_settings small {
+  display: block;
+  opacity: 0.7;
+  margin-top: 4px;
+}
+#fish_audio_tts_settings label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+#fish_audio_tts_settings .checkbox_label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: normal;
+  margin-top: 6px;
+}
+.fish-tts-warning {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 170, 0, 0.15);
+  border: 1px solid rgba(255, 170, 0, 0.4);
+  font-size: 0.9em;
+  line-height: 1.5;
+}
+.fish-tts-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+  align-items: end;
+}
+.fish-tts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.fish-tts-status {
+  margin-top: 8px;
+  font-size: 0.9em;
+  min-height: 1.2em;
+  opacity: 0.9;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fish-tts-status.error { color: #ff7b7b; }
+.fish-tts-status.ok { color: #7be495; }
