@@ -95,7 +95,7 @@
 .fish-tts-voice-item { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 8px; border-radius: 8px; background: rgba(127,127,127,0.10); margin-top: 6px; word-break: break-all; }
 .fish-tts-voice-item button { flex: 0 0 auto; }
 .fish-tts-badge-paused { color: #ffd166; border-color: rgba(255,209,102,0.6); background: rgba(255,209,102,0.12); }
-/* 浮动状态条 v1.4.0：可拖动 + 播放控制 */
+/* 浮动状态条 v1.5.0：常驻 + 可收起成 pill + 可拖动 + 播放控制 */
 #fish-tts-float {
   position: fixed; right: 16px; bottom: 16px; z-index: 9999;
   display: none; align-items: center; gap: 6px; flex-wrap: wrap;
@@ -110,7 +110,6 @@
 #fish-tts-float.fish-tts-float-error { background: rgba(90,18,18,0.95); border-color: rgba(255,123,123,0.7); }
 #fish-tts-float.fish-tts-float-playing { background: rgba(14,70,32,0.95); }
 #fish-tts-float.fish-tts-float-paused { background: rgba(80,62,10,0.95); }
-#fish-tts-float .fish-tts-float-close { opacity: 0.7; margin-left: 2px; cursor: pointer; background: none; border: none; color: inherit; font-size: 15px; padding: 2px 4px; }
 .fish-tts-drag-handle { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; opacity: 0.85; padding: 4px 6px; font-size: 15px; line-height: 1; flex: 0 0 auto; }
 .fish-tts-drag-handle:active { cursor: grabbing; }
 .fish-tts-float-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
@@ -139,3 +138,33 @@
   border: 2px solid rgba(127,127,127,0.35); border-top-color: currentColor;
   animation: fish-tts-spin 0.8s linear infinite;
 }
+
+/* ---- v1.5.0 常驻悬浮窗：音声名 / 收起按钮 / 小 pill ---- */
+#fish-tts-float .fish-tts-float-voice { opacity: 0.85; font-size: 12px; white-space: nowrap; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+#fish-tts-float .fish-tts-float-collapse { opacity: 0.8; margin-left: 2px; cursor: pointer; background: none; border: none; color: inherit; font-size: 17px; line-height: 1; padding: 2px 6px; flex: 0 0 auto; }
+#fish-tts-float .fish-tts-float-collapse:hover { opacity: 1; }
+#fish-tts-float .fish-tts-pill { display: none; }
+#fish-tts-float.fish-tts-collapsed {
+  width: 48px; height: 48px; min-width: 48px; padding: 0;
+  border-radius: 999px; align-items: center; justify-content: center; flex-wrap: nowrap;
+}
+#fish-tts-float.fish-tts-collapsed > *:not(.fish-tts-pill) { display: none !important; }
+#fish-tts-float.fish-tts-collapsed .fish-tts-pill {
+  display: inline-flex; align-items: center; justify-content: center;
+  position: relative; width: 48px; height: 48px; border-radius: 999px;
+  cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
+  font-size: 20px; line-height: 1;
+}
+.fish-tts-pill-dot {
+  position: absolute; right: 4px; bottom: 4px; width: 11px; height: 11px;
+  border-radius: 50%; border: 2px solid rgba(20,20,20,0.92);
+  background: #9aa0a6; pointer-events: none;
+}
+#fish-tts-float[data-status="generating"] .fish-tts-pill-dot { background: #ffd166; animation: fish-tts-dot-pulse 0.9s ease-in-out infinite alternate; }
+#fish-tts-float[data-status="playing"] .fish-tts-pill-dot { background: #7be495; }
+#fish-tts-float[data-status="done"] .fish-tts-pill-dot { background: #7be495; }
+#fish-tts-float[data-status="paused"] .fish-tts-pill-dot { background: #ffd166; }
+#fish-tts-float[data-status="error"] .fish-tts-pill-dot { background: #ff7b7b; }
+#fish-tts-float[data-status="skipped"] .fish-tts-pill-dot { background: #b8b8b8; }
+#fish-tts-float[data-status="idle"] .fish-tts-pill-dot { background: #9aa0a6; }
+@keyframes fish-tts-dot-pulse { from { opacity: 0.55; } to { opacity: 1; } }
