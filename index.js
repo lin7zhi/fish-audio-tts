@@ -1,7 +1,8 @@
-// Fish Audio TTS - SillyTavern Extension v1.6.0
+// Fish Audio TTS - SillyTavern Extension v1.7.0
 // 角色回复自动调用 Fish Audio 合成语音并播放
 // v1.5.0: 悬浮窗常驻（空闲也显示状态+当前音声名、不再自动消失）/ 可收起成小圆 pill（喇叭+状态点、状态记住）/ pill 可拖动且与展开共用位置记忆、拖动不误触展开
-// v1.6.0: 边播边预生成 — 400 字切块不变，播放当前段时后台提前合成后面 2 段并缓存（并发最多 2 个），段间不用等 API；停止/新消息打断时取消预生成并清缓存；单段失败只报那一段；状态区同时显示合成进度和播放进度
+// v1.6.0: 边播边预生成 — 播放当前段时后台提前合成后面 2 段并缓存（并发最多 2 个），段间不用等 API；停止/新消息打断时取消预生成并清缓存；单段失败只报那一段；状态区同时显示合成进度和播放进度
+// v1.7.0: 切块改为每段最多 800 字；正文/对话分音声分速度 — 引号内为对话、引号外为正文，按引号边界切成小段、各用自己的音声和速度合成再顺序播放；分开开关默认开，音声没填回退主音声、速度没填用 1.0；失败写清是正文段还是对话段
 // v1.4.0: 多音声保存切换 / 悬浮窗可拖动并记住位置 / 暂停继续、停止生成、手动生成、快进后退10秒+进度时间
 // v1.3.0: 思维链不读 — 合成前整块删除 <think> 等推理/隐藏块，只剩思维链时跳过不合成
 // v1.2.0: 状态反馈 — 设置面板状态区 / toastr / 右下角浮动条 / 消息旁喇叭图标 / 新消息打断旧音频
@@ -23,6 +24,13 @@ const defaultSettings = {
   selectedVoiceId: '',
   floatPos: null,
   floatCollapsed: false,
+  splitVoices: true,
+  narrationVoiceId: '',
+  narrationReferenceId: '',
+  narrationSpeed: 1.0,
+  dialogueVoiceId: '',
+  dialogueReferenceId: '',
+  dialogueSpeed: 1.0,
 };
 
 let currentAudio = null;
@@ -329,6 +337,7 @@ function renderVoiceUI(){
       if(curId && list.some(v=>v.id===curId)) sel.value=curId;
     }
   }
+  try{ renderDualVoiceSelects(); }catch(_){}
   const box=document.querySelector('#fish_tts_voice_list');
   if(box){
     box.innerHTML='';
@@ -341,6 +350,20 @@ function renderVoiceUI(){
       row.appendChild(info); row.appendChild(btn); box.appendChild(row);
     });
   }
+}
+function renderDualVoiceSelects(){
+  try{
+    const s=getSettings(); const list=getSavedVoices();
+    const fill=(selId, curId)=>{
+      const sel=document.querySelector(selId); if(!sel) return;
+      sel.innerHTML='';
+      const ph=document.createElement('option'); ph.value=''; ph.textContent='— 不选（用下面填的 ID / 回退主音声） —'; sel.appendChild(ph);
+      list.forEach(v=>{ const o=document.createElement('option'); o.value=v.id; o.textContent=v.name+'（'+(v.model||'s3-pro-free')+'）'; sel.appendChild(o); });
+      if(curId && list.some(v=>v.id===curId)) sel.value=curId; else sel.value='';
+    };
+    fill('#fish_tts_narration_voice', s.narrationVoiceId||'');
+    fill('#fish_tts_dialogue_voice', s.dialogueVoiceId||'');
+  }catch(_){}
 }
 function applyVoice(id){
   const v=getSavedVoices().find(x=>x.id===id); if(!v) return;
@@ -648,7 +671,7 @@ text = text.replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
 return text;
 }
 
-function splitText(text, maxLen = 400) {
+function splitText(text, maxLen = 800) {
 if (text.length <= maxLen) return [text];
 const sentences = text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) || [text];
 const chunks = []; let cur = '';
@@ -660,6 +683,67 @@ if (cur.trim()) chunks.push(cur.trim());
 return chunks.filter(Boolean);
 }
 
+// ---- v1.7.0 正文 / 对话拆分：引号内是对话，引号外是正文 ----
+const QUOTE_PAIRS = [
+  { open: '\u201C', close: '\u201D' },
+  { open: '\u300C', close: '\u300D' },
+  { open: '\u300E', close: '\u300F' },
+  { open: '"', close: '"' },
+];
+function splitByDialogue(text){
+  const src = String(text || '');
+  if (!src) return [];
+  const parts = []; let buf = ''; let inDialogue = false; let expectedClose = null;
+  const flush = (type) => { if (buf) { parts.push({ text: buf, type }); buf = ''; } };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (!inDialogue) {
+      const pair = QUOTE_PAIRS.find(p => p.open === ch);
+      if (pair) { flush('narration'); inDialogue = true; expectedClose = pair.close; continue; }
+      buf += ch;
+    } else {
+      if (ch === expectedClose) { flush('dialogue'); inDialogue = false; expectedClose = null; continue; }
+      buf += ch;
+    }
+  }
+  flush(inDialogue ? 'dialogue' : 'narration');
+  return parts.filter(p => p.text && p.text.trim()).map(p => ({ text: p.text, type: p.type }));
+}
+function splitTextTyped(text, maxLen = 800){
+  const s = getSettings();
+  if (!s.splitVoices) {
+    return splitText(text, maxLen).map(chunk => ({ text: chunk, type: 'narration' }));
+  }
+  const out = [];
+  for (const part of splitByDialogue(text)) {
+    for (const chunk of splitText(part.text, maxLen)) out.push({ text: chunk, type: part.type });
+  }
+  return out.filter(c => c.text && c.text.trim());
+}
+function typeLabel(type){ return type === 'dialogue' ? '对话' : '正文'; }
+function parseSpeed(v){
+  const n = Number(v);
+  return (isFinite(n) && n > 0) ? n : 1.0;
+}
+function resolveVoiceForType(type){
+  const s = getSettings();
+  const mainRef = String(s.referenceId || '').trim();
+  const mainSpeed = parseSpeed(s.speed);
+  if (!s.splitVoices) return { referenceId: mainRef, speed: mainSpeed };
+  const isDlg = type === 'dialogue';
+  const directRef = String(isDlg ? (s.dialogueReferenceId || '') : (s.narrationReferenceId || '')).trim();
+  const savedId = isDlg ? (s.dialogueVoiceId || '') : (s.narrationVoiceId || '');
+  let ref = directRef;
+  if (!ref && savedId) {
+    const v = getSavedVoices().find(x => x.id === savedId);
+    if (v) ref = String(v.referenceId || '').trim();
+  }
+  if (!ref) ref = mainRef;
+  const rawSpeed = isDlg ? s.dialogueSpeed : s.narrationSpeed;
+  const speed = (rawSpeed === '' || rawSpeed == null || Number(rawSpeed) === 0) ? 1.0 : parseSpeed(rawSpeed);
+  return { referenceId: ref, speed };
+}
+
 // ---- Fish Audio 调用 ----
 function errorMessage(status) {
   if (status === 401) return 'API Key 不对（401）：请检查设置里的 API Key 是否粘贴完整、没有多余空格。';
@@ -669,13 +753,15 @@ function errorMessage(status) {
   return `合成失败（HTTP ${status}），请稍后再试。`;
 }
 
-async function synthesize(text, signal) {
+async function synthesize(text, signal, voiceOpts = {}) {
   const s = getSettings();
   if (!s.apiKey) throw new Error('还没填 API Key：请到扩展设置里填 Fish Audio 的 API Key。');
   const body = { text, format: s.format || 'mp3' };
-  if (s.referenceId && s.referenceId.trim()) body.reference_id = s.referenceId.trim();
-  if (s.speed && Number(s.speed) !== 1) {
-    body.prosody = { speed: Number(s.speed) };
+  const refId = voiceOpts.referenceId !== undefined ? String(voiceOpts.referenceId || '').trim() : (s.referenceId ? s.referenceId.trim() : '');
+  if (refId) body.reference_id = refId;
+  const spd = voiceOpts.speed !== undefined ? parseSpeed(voiceOpts.speed) : s.speed;
+  if (spd && Number(spd) !== 1) {
+    body.prosody = { speed: Number(spd) };
   }
   // 注意：s3-pro-free 不要带 latency 参数，这里全程不传 latency
   const res = await fetch(API_URL, {
@@ -748,12 +834,12 @@ async function speak(rawText, messageId = null) {
   if (messageId!=null) ensureMsgIcon(messageId);
   toast('info', '正在生成语音…');
 
-  // ---- v1.6.0 边播边预生成流水线 ----
-  // 长文仍按句切成每段最多 400 字（splitText 不变），合成顺序不变。
+  // ---- v1.6.0 边播边预生成流水线 / v1.7.0 正文对话分音声 ----
+  // 长文按句切成每段最多 800 字；开分音声时先按引号边界拆正文/对话小段，每小段用自己的音声和速度合成，顺序不变。
   // 播放第 1 段时，后台同时预生成后面 1~2 段，合成好的 blob 先存进 cache，
   // 当前段播完直接播缓存好的下一段，不再现等 API；下一段还没合成完时只等那一段。
   // 同时在途的合成请求最多 2 个（MAX_PREFETCH_CONCURRENT），不会一次全并发打 Fish。
-  const chunks = splitText(text);
+  const chunks = splitTextTyped(text);
   const total = chunks.length;
   const MAX_PREFETCH_CONCURRENT = 2;
   const PREFETCH_LOOKAHEAD = 2; // 播放当前段时，提前合成后面 2 段
@@ -790,7 +876,8 @@ async function speak(rawText, messageId = null) {
     if (i === 0) currentAbort = controller;
     inFlight++;
     const entry = { state: 'pending', blob: null, error: null, controller, promise: null };
-    entry.promise = synthesize(chunks[i], controller ? controller.signal : undefined)
+    const voiceOpts = resolveVoiceForType(chunks[i].type);
+    entry.promise = synthesize(chunks[i].text, controller ? controller.signal : undefined, voiceOpts)
       .then(blob => { entry.state = 'ready'; entry.blob = blob; return blob; })
       .catch(err => { entry.state = 'error'; entry.error = err; throw err; })
       .finally(() => {
@@ -840,10 +927,10 @@ async function speak(rawText, messageId = null) {
         if ((e && e.name === 'AbortError') || isStale()) { console.log('[Fish Audio TTS] 预生成请求已取消（被打断）第', idx + 1, '段'); break; }
         // 只报这一段的错：记下来、状态区显示这一段的失败原因，后面的段继续
         const reason = (e && e.message) || String(e);
-        failedChunks.push({ idx, reason });
-        console.error(`[Fish Audio TTS] 第 ${idx + 1}/${total} 段合成失败：${reason}`);
-        updateStatus('error', { error: `第 ${idx + 1}/${total} 段合成失败：${reason}`, preview: preview30(text), messageId });
-        toast('error', `第 ${idx + 1}/${total} 段生成失败：${reason}`);
+        failedChunks.push({ idx, reason, type: chunks[idx].type });
+        console.error(`[Fish Audio TTS] 第 ${idx + 1}/${total} 段（${typeLabel(chunks[idx].type)}段）合成失败：${reason}`);
+        updateStatus('error', { error: `第 ${idx + 1}/${total} 段（${typeLabel(chunks[idx].type)}段）合成失败：${reason}`, preview: preview30(text), messageId });
+        toast('error', `第 ${idx + 1}/${total} 段（${typeLabel(chunks[idx].type)}段）生成失败：${reason}`);
         continue;
       }
       if (isStale()) break;
@@ -860,7 +947,7 @@ async function speak(rawText, messageId = null) {
       if (failedChunks.length) {
         // 有段失败时，最终状态只指向失败的那一段，不把已播完的段算成失败
         const lastFail = failedChunks[failedChunks.length - 1];
-        const failText = failedChunks.map(f => `第 ${f.idx + 1}/${total} 段`).join('、') + `合成失败：${lastFail.reason}`;
+        const failText = failedChunks.map(f => `第 ${f.idx + 1}/${total} 段（${typeLabel(f.type)}段）`).join('、') + `合成失败：${lastFail.reason}`;
         updateStatus('error', { error: failText, preview: preview30(text), messageId });
         setStatus(failText, 'error');
       } else {
@@ -926,6 +1013,14 @@ function loadSettingsUI() {
   $('#fish_tts_only_character').prop('checked', !!s.onlyCharacter);
   $('#fish_tts_auto_emotion').prop('checked', s.autoEmotion !== false);
   $('#fish_tts_custom_strip_tags').val(s.customStripTags || '');
+  $('#fish_tts_split_voices').prop('checked', s.splitVoices !== false);
+  $('#fish_tts_narration_reference_id').val(s.narrationReferenceId || '');
+  $('#fish_tts_dialogue_reference_id').val(s.dialogueReferenceId || '');
+  $('#fish_tts_narration_speed').val(s.narrationSpeed == null ? 1 : s.narrationSpeed);
+  $('#fish_tts_narration_speed_value').text(parseSpeed(s.narrationSpeed).toFixed(1));
+  $('#fish_tts_dialogue_speed').val(s.dialogueSpeed == null ? 1 : s.dialogueSpeed);
+  $('#fish_tts_dialogue_speed_value').text(parseSpeed(s.dialogueSpeed).toFixed(1));
+  try { renderDualVoiceSelects(); } catch (_) {}
   $('#fish_tts_paid_warning').toggle(s.model === 's3-pro');
   try { renderVoiceUI(); } catch (_) {}
   try { updateProgressDisplay(); } catch (_) {}
@@ -948,6 +1043,13 @@ function bindSettingsUI() {
   $('#fish_tts_only_character').on('change', function () { s.onlyCharacter = $(this).prop('checked'); save(); });
   $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
   $('#fish_tts_custom_strip_tags').on('input', function () { s.customStripTags = $(this).val(); save(); });
+  $('#fish_tts_split_voices').on('change', function () { s.splitVoices = $(this).prop('checked'); save(); });
+  $('#fish_tts_narration_voice').on('change', function () { s.narrationVoiceId = $(this).val(); save(); });
+  $('#fish_tts_dialogue_voice').on('change', function () { s.dialogueVoiceId = $(this).val(); save(); });
+  $('#fish_tts_narration_reference_id').on('input', function () { s.narrationReferenceId = $(this).val(); save(); });
+  $('#fish_tts_dialogue_reference_id').on('input', function () { s.dialogueReferenceId = $(this).val(); save(); });
+  $('#fish_tts_narration_speed').on('input', function () { s.narrationSpeed = Number($(this).val()); $('#fish_tts_narration_speed_value').text(parseSpeed(s.narrationSpeed).toFixed(1)); save(); });
+  $('#fish_tts_dialogue_speed').on('input', function () { s.dialogueSpeed = Number($(this).val()); $('#fish_tts_dialogue_speed_value').text(parseSpeed(s.dialogueSpeed).toFixed(1)); save(); });
   $('#fish_tts_saved_voices').on('change', function () { const id=$(this).val(); if(id) applyVoice(id); });
   $('#fish_tts_save_voice_btn').on('click', () => saveCurrentVoice());
   $('#fish_tts_rename_voice_btn').on('click', () => renameSelectedVoice());
@@ -984,5 +1086,5 @@ jQuery(async () => {
   ensureFloatBar();
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v1.6.0');
+  console.log('[Fish Audio TTS] 已加载 v1.7.0');
 });

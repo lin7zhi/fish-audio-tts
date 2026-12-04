@@ -168,3 +168,10 @@
 #fish-tts-float[data-status="skipped"] .fish-tts-pill-dot { background: #b8b8b8; }
 #fish-tts-float[data-status="idle"] .fish-tts-pill-dot { background: #9aa0a6; }
 @keyframes fish-tts-dot-pulse { from { opacity: 0.55; } to { opacity: 1; } }
+
+/* 正文/对话分音声 v1.7.0 */
+.fish-tts-dual-panel {
+  margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid rgba(127,127,127,0.35); background: rgba(127,127,127,0.08);
+}
+.fish-tts-dual-title { font-weight: 700; margin-bottom: 6px; }

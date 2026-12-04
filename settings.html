@@ -42,6 +42,36 @@
         <div id="fish_tts_voice_list" class="fish-tts-voice-list"></div>
       </div>
 
+
+      <div class="fish-tts-dual-panel">
+        <div class="fish-tts-dual-title">正文和对话分开音声（v1.7.0）</div>
+        <small>引号里的算对话，引号外的算正文。一段里既有正文又有对话时，会先按引号边界切成小段，每小段用自己的音声和速度单独合成，再按顺序接着播，不会混在一个请求里。</small>
+        <label class="checkbox_label" style="margin-top:10px;">
+          <input id="fish_tts_split_voices" type="checkbox" checked />
+          <span>正文和对话分开音声</span>
+        </label>
+        <small>默认开。关了就全用上面的主音声和主语速，不再区分正文 / 对话。</small>
+
+        <label for="fish_tts_narration_voice" style="margin-top:10px;">正文音声（从「我的音声」里选）</label>
+        <select id="fish_tts_narration_voice" class="text_pole">
+          <option value="">— 不选（用下面填的 ID / 回退主音声） —</option>
+        </select>
+        <label for="fish_tts_narration_reference_id" style="margin-top:10px;">正文音声 reference_id（也可以直接填）</label>
+        <input id="fish_tts_narration_reference_id" type="text" class="text_pole" placeholder="留空则用上面下拉选的音声，再没选就回退主音声" />
+        <label for="fish_tts_narration_speed" style="margin-top:10px;">正文速度 <span id="fish_tts_narration_speed_value">1.0</span></label>
+        <input id="fish_tts_narration_speed" type="range" min="0.5" max="2" step="0.1" value="1" />
+
+        <label for="fish_tts_dialogue_voice" style="margin-top:10px;">对话音声（从「我的音声」里选）</label>
+        <select id="fish_tts_dialogue_voice" class="text_pole">
+          <option value="">— 不选（用下面填的 ID / 回退主音声） —</option>
+        </select>
+        <label for="fish_tts_dialogue_reference_id" style="margin-top:10px;">对话音声 reference_id（也可以直接填）</label>
+        <input id="fish_tts_dialogue_reference_id" type="text" class="text_pole" placeholder="留空则用上面下拉选的音声，再没选就回退主音声" />
+        <label for="fish_tts_dialogue_speed" style="margin-top:10px;">对话速度 <span id="fish_tts_dialogue_speed_value">1.0</span></label>
+        <input id="fish_tts_dialogue_speed" type="range" min="0.5" max="2" step="0.1" value="1" />
+        <small>两组速度默认都是 1.0。优先级：直接填的 reference_id &gt; 下拉选的已保存音声 &gt; 主音声。某一组没填音声就回退到主音声（上面「音色 reference_id」那个），速度没填或填 0 就用 1.0。某一段合成失败时，状态区会写清是正文段还是对话段失败。</small>
+      </div>
+
       <div class="fish-tts-row">
         <div>
           <label for="fish_tts_format">格式</label>
@@ -121,7 +151,7 @@
           <span class="fish-tts-status-label">失败原因</span>
           <span id="fish_tts_last_error" class="fish-tts-status-value fish-tts-error-text"></span>
         </div>
-        <small>状态也会同步弹 toastr 提示、显示在聊天右下角浮动条和消息旁的喇叭图标上。悬浮窗 v1.5.0 起常驻显示（空闲时也在，会显示当前音声名），点悬浮窗右上角的「−」可以收起成一个小圆 pill，再点 pill 就展开；收起 / 展开状态和位置都会记住。v1.6.0 起长文是边播边预生成：播放当前段时后台已经在合成下一段，状态会同时显示「正在合成（x/共几段）… 播放中（y/共几段）」，段间不用再等合成。打开浏览器控制台搜 [Fish Audio TTS] 也能看到每次状态变化。</small>
+        <small>状态也会同步弹 toastr 提示、显示在聊天右下角浮动条和消息旁的喇叭图标上。悬浮窗 v1.5.0 起常驻显示（空闲时也在，会显示当前音声名），点悬浮窗右上角的「−」可以收起成一个小圆 pill，再点 pill 就展开；收起 / 展开状态和位置都会记住。v1.7.0 起长文每段最多 800 字、正文和对话按引号分开用两组音声和速度合成；v1.6.0 起长文是边播边预生成：播放当前段时后台已经在合成下一段，状态会同时显示「正在合成（x/共几段）… 播放中（y/共几段）」，段间不用再等合成。打开浏览器控制台搜 [Fish Audio TTS] 也能看到每次状态变化。</small>
       </div>
     </div>
   </div>
