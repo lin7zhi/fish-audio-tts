@@ -1,5 +1,5 @@
-// Fish Audio TTS - SillyTavern Extension v1.9.0
-// v1.9.0: 引号里的拟声词/物品声（如“滋咕”）不再算对话、改按正文音声和正文速度读 — 引号内容不超过 4 字、或只有拟声字、或命中内置/自定义拟声词表，任一成立就改判正文；改判后按 v1.8.0 合并规则并入前后正文一起读，不单独成段；设置里可加自定义拟声词（逗号隔开），开关「拟声词按正文读」默认开、关了回到引号里都算对话
+// Fish Audio TTS - SillyTavern Extension v2.0.0
+// v2.0.0: 判断引号里是对话还是拟声词/物品声，改成最简单的字数规则，不再靠内置拟声词表，也不用复杂的句子结构判断 — 引号“”里的内容少于 5 个字就归正文（按正文音声/速度读），5 个字及以上才算对话（用对话音声/速度）；内置拟声词表只作兜底（内容明明是词表里那种拟声词时才补判正文），不是主要判断；自定义拟声词只是可选补充，不填完全能用；改判后按 v1.8.0 合并规则并入前后正文一起读，不单独成段；开关「拟声词按正文读」默认开、关了回到引号里都算对话
 // 角色回复自动调用 Fish Audio 合成语音并播放
 // v1.5.0: 悬浮窗常驻（空闲也显示状态+当前音声名、不再自动消失）/ 可收起成小圆 pill（喇叭+状态点、状态记住）/ pill 可拖动且与展开共用位置记忆、拖动不误触展开
 // v1.6.0: 边播边预生成 — 播放当前段时后台提前合成后面 2 段并缓存（并发最多 2 个），段间不用等 API；停止/新消息打断时取消预生成并清缓存；单段失败只报那一段；状态区同时显示合成进度和播放进度
@@ -713,12 +713,14 @@ function splitByDialogue(text){
   flush(inDialogue ? 'dialogue' : 'narration');
   return parts.filter(p => p.text && p.text.trim()).map(p => ({ text: p.text, type: p.type }));
 }
-// ---- v1.9.0 拟声词 / 物品声改判正文 ----
-// 例：发出细微黏腻的“滋咕”水声 — “滋咕”在引号里，但它不是人物说的话，
-// 用对话音声读很怪。改判规则（开关开时，任一成立就把该引号小段改判为正文）：
-//   1) 引号内容去掉标点/空白后不超过 4 个字；
-//   2) 内容的每个字都在拟声字集合里（内置词表+自定义词拆出的字）；
-//   3) 内容本身命中拟声词表（内置+自定义），或能由词表里的词拼完（如“滋咕啪”）。
+// ---- v2.0.0 引号内容改判正文：只看字数，少于 5 个字归正文 ----
+// 最简单的规则（用户定）：引号“”里的内容少于 5 个字就不是对话，归正文；
+// 5 个字及以上才算对话。例如“滋咕”只有 2 个字 -> 正文；
+// “好滑……热乎乎的精液全糊在脚趾缝里了”很长 -> 对话。
+// 字数 = 去掉标点、空白和装饰符号（♡ 等）后剩下的字数，标点不占字数。
+// 内置拟声词表只作兜底：只有内容完整命中词表、或能由词表里的词拼完、
+// 或每个字都在词表字集合里时，才补判正文；它不是主要判断，长句不会命中。
+// 自定义拟声词同样只是可选兜底补充，不填完全能用。
 const BUILTIN_ONOMATOPOEIA = ['滋咕','滋','啪','啪啪','咕','咕噜','噗','啪嗒','嘶','唔','嗯','啊','哈','呼','吱','嘎吱','哗','咚','砰','嗒','滴答','呼噜','咕嘟','滋滋','啪啪啪'];
 function getOnomatopoeiaWords(){
   const words = [...BUILTIN_ONOMATOPOEIA];
@@ -733,16 +735,16 @@ function getOnomatopoeiaWords(){
 function onomatopoeiaCore(text){
   return String(text||'').replace(/[\s。．.，、！？!?；;：:…·~～♡♥☆★\-—_“”"「」『』（）()]/g,'').trim();
 }
-function isOnomatopoeia(text){
-  const core = onomatopoeiaCore(text);
+function quotedContentLength(text){
+  return [...onomatopoeiaCore(text)].length;
+}
+function isBuiltinFallbackHit(core){
   if (!core) return false;
-  if (core.length <= 4) return true;
   const words = getOnomatopoeiaWords();
   if (words.includes(core)) return true;
   const charSet = new Set();
   for (const w of words) for (const ch of w) charSet.add(ch);
   if ([...core].every(ch => charSet.has(ch))) return true;
-  // 能被词表里的词从头到尾拼完也算（如 滋咕+啪）
   let rest = core;
   while (rest) {
     const hit = words.find(w => rest.startsWith(w));
@@ -751,12 +753,27 @@ function isOnomatopoeia(text){
   }
   return rest === '';
 }
+function isOnomatopoeia(text){
+  const core = onomatopoeiaCore(text);
+  if (!core) return false;
+  // 主要判断：少于 5 个字 -> 不是对话，归正文
+  if ([...core].length < 5) return true;
+  // 兜底：5 个字及以上，只有明明是拟声词（命中兜底词表）才补判正文
+  return isBuiltinFallbackHit(core);
+}
+function isDialogueQuote(text){
+  const core = onomatopoeiaCore(text);
+  if (!core) return false;
+  return !isOnomatopoeia(text);
+}
 function reclassifyOnomatopoeia(parts){
   let enabled = true;
   try { enabled = getSettings().onomatopoeiaAsNarration !== false; } catch (_) {}
   if (!enabled) return parts;
   return parts.map(p => (p.type === 'dialogue' && isOnomatopoeia(p.text)) ? { text: p.text, type: 'narration' } : p);
 }
+// 新名字，同一件事：把引号里少于 5 个字（或兜底命中拟声词）的小段改判正文
+const reclassifyShortQuotes = reclassifyOnomatopoeia;
 // ---- v1.8.0 合并：连续同类型先合并到接近 800 字再切块，不要每遇到一个引号就单独合成 ----
 // v1.7.0 的做法是每个引号小段各自再按 800 字切块、各自发一个请求：
 // 一句短对话、一小段正文都会单独成一段，所以段数变多、每段时长反而从约 1:29 掉到约 0:58。
@@ -822,7 +839,7 @@ function splitTextTyped(text, maxLen = 800){
     // 没开分音声，或两组音声/速度实际一样：完全不按引号切，直接按 800 字切块
     return splitText(text, maxLen).map(chunk => ({ text: chunk, type: 'narration' }));
   }
-  // 1) 按引号分出正文/对话小段；v1.9.0：引号里的拟声词/物品声先改判正文，再走合并，天然并入前后正文不单独成段
+  // 1) 按引号分出正文/对话小段；v2.0.0：引号里少于 5 个字的小段先改判正文，再走合并，天然并入前后正文不单独成段
   const parts = reclassifyOnomatopoeia(splitByDialogue(text));
   // 2) 连续同类型先合并，再把很短的小段并入邻段，最后再合并一次连续同类型
   const groups = absorbShortSegments(mergeConsecutiveSameType(parts));
