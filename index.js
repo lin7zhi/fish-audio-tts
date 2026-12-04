@@ -1,6 +1,7 @@
-// Fish Audio TTS - SillyTavern Extension v1.5.0
+// Fish Audio TTS - SillyTavern Extension v1.6.0
 // 角色回复自动调用 Fish Audio 合成语音并播放
 // v1.5.0: 悬浮窗常驻（空闲也显示状态+当前音声名、不再自动消失）/ 可收起成小圆 pill（喇叭+状态点、状态记住）/ pill 可拖动且与展开共用位置记忆、拖动不误触展开
+// v1.6.0: 边播边预生成 — 400 字切块不变，播放当前段时后台提前合成后面 2 段并缓存（并发最多 2 个），段间不用等 API；停止/新消息打断时取消预生成并清缓存；单段失败只报那一段；状态区同时显示合成进度和播放进度
 // v1.4.0: 多音声保存切换 / 悬浮窗可拖动并记住位置 / 暂停继续、停止生成、手动生成、快进后退10秒+进度时间
 // v1.3.0: 思维链不读 — 合成前整块删除 <think> 等推理/隐藏块，只剩思维链时跳过不合成
 // v1.2.0: 状态反馈 — 设置面板状态区 / toastr / 右下角浮动条 / 消息旁喇叭图标 / 新消息打断旧音频
@@ -34,13 +35,16 @@ const spokenKeys = new Set();
 // ---- v1.2.0 状态反馈 ----
 let speakSeq = 0;
 let currentAbort = null;
+// ---- v1.6.0 预生成：在途合成请求的 AbortController 集合 + 预生成缓存（打断时统一取消/清空） ----
+let activeSynthControllers = new Set();
+let prefetchCache = new Map();
 let currentMessageId = null;
 let currentRawText = '';
 let floatHideTimer = null;
 const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', paused: '已暂停', error: '生成失败', done: '已完成', skipped: '已跳过：只有思维链，无正文可读' };
 let isPaused = false;
 let progressTimer = null;
-let currentStatus = { status: 'idle', label: '空闲', preview: '', time: '', error: '', messageId: null };
+let currentStatus = { status: 'idle', label: '空闲', preview: '', time: '', error: '', messageId: null, detail: '' };
 const messageState = new Map(); // messageId -> {state, rawText, blob, text}
 function fmtTime(d){ try{ return new Date(d||Date.now()).toLocaleString(); }catch(_){ return ''; } }
 function preview30(t){ const s=String(t||'').replace(/\s+/g,' ').trim(); return s.length>30? s.slice(0,30)+'…' : s; }
@@ -218,8 +222,8 @@ function renderFloatBar(){
   if(voiceEl) voiceEl.textContent='🎙 '+getCurrentVoiceName();
   el.classList.remove('fish-tts-float-error','fish-tts-float-playing','fish-tts-float-paused');
   const pauseBtn=el.querySelector('[data-act="pause"]'); if(pauseBtn) pauseBtn.textContent=isPaused?'▶ 继续':'⏸ 暂停';
-  if(currentStatus.status==='generating'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='<span class="fish-tts-spinner"></span>'; txt.textContent='正在生成语音…'; }
-  else if(currentStatus.status==='playing'){ el.classList.add('fish-tts-float-show','fish-tts-float-playing'); icon.innerHTML='🔊'; txt.textContent='播放中'; }
+  if(currentStatus.status==='generating'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='<span class="fish-tts-spinner"></span>'; txt.textContent=currentStatus.detail||'正在生成语音…'; }
+  else if(currentStatus.status==='playing'){ el.classList.add('fish-tts-float-show','fish-tts-float-playing'); icon.innerHTML='🔊'; txt.textContent=currentStatus.detail||'播放中'; }
   else if(currentStatus.status==='paused'){ el.classList.add('fish-tts-float-show','fish-tts-float-paused'); icon.innerHTML='⏸'; txt.textContent='已暂停'; }
   else if(currentStatus.status==='error'){ el.classList.add('fish-tts-float-show','fish-tts-float-error'); icon.innerHTML='⚠'; txt.textContent='生成失败：'+(currentStatus.error||'未知错误'); }
   else if(currentStatus.status==='done'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='✓'; txt.textContent='已完成'; }
@@ -266,18 +270,18 @@ async function onMsgIconClick(messageId){
   }
 }
 function updateStatus(status, opts={}){
-  const label=STATUS_LABELS[status]||status;
+  const label= opts.label || STATUS_LABELS[status]||status;
   const preview= opts.preview!==undefined? opts.preview : (opts.text? preview30(opts.text): currentStatus.preview);
   const time= fmtTime();
   const error= status==='error'? (opts.error||'') : (opts.error!==undefined? opts.error: (status==='generating'||status==='playing'? '' : currentStatus.error));
-  currentStatus={status,label,preview,time,error: status==='error'?error:'',messageId: opts.messageId!==undefined?opts.messageId:currentStatus.messageId};
+  currentStatus={status,label,preview,time,error: status==='error'?error:'',messageId: opts.messageId!==undefined?opts.messageId:currentStatus.messageId,detail: opts.detail!==undefined?opts.detail:(opts.label||'')};
   // 控制台
   const logMsg=`[Fish Audio TTS] 状态: ${label} | 消息: ${preview||'—'} | 时间: ${time}`+(currentStatus.error?` | 失败原因: ${currentStatus.error}`:'');
   if(status==='error') console.error(logMsg); else console.log(logMsg);
   // 设置面板
   try{
     const badge=document.querySelector('#fish_tts_state_badge');
-    if(badge){ badge.textContent=label; badge.className='fish-tts-badge fish-tts-badge-'+status; }
+    if(badge){ badge.textContent=(STATUS_LABELS[status]||label); badge.className='fish-tts-badge fish-tts-badge-'+status; }
     const stEl=document.querySelector('#fish_tts_status');
     if(stEl){ stEl.textContent= status==='error'? ('生成失败：'+currentStatus.error) : label; stEl.className='fish-tts-status '+(status==='error'?'error':status==='done'?'ok':''); }
     const lt=document.querySelector('#fish_tts_last_text'); if(lt) lt.textContent= preview||'—';
@@ -298,8 +302,14 @@ function updateStatus(status, opts={}){
 function cancelCurrent(reason){
   speakSeq++; stopRequested=true; isPaused=false;
   try{ if(currentAbort) currentAbort.abort(); }catch(_){}
-  currentAbort=null; stopAudio(false);
-  console.log('[Fish Audio TTS] 已打断上一条', reason||'');
+  currentAbort=null;
+  // v1.6.0: 同时取消后台正在预生成的请求、清掉预生成缓存，不再继续生成/播放旧的段
+  try{ activeSynthControllers.forEach(c=>{ try{ c.abort(); }catch(_){} }); }catch(_){}
+  activeSynthControllers.clear();
+  try{ if(prefetchCache) prefetchCache.clear(); }catch(_){}
+  prefetchCache = new Map();
+  stopAudio(false);
+  console.log('[Fish Audio TTS] 已打断上一条（含取消预生成、清空缓存）', reason||'');
 }
 
 
@@ -728,50 +738,147 @@ async function speak(rawText, messageId = null) {
     }
     return;
   }
-  // 新消息先停掉上一条还在生成/播放的音频，状态切到新消息
+  // 新消息先停掉上一条还在生成/播放的音频，并取消上一条的后台预生成、清掉它的缓存
   cancelCurrent('新消息开始合成');
   const mySeq = speakSeq;
   stopRequested = false; isPlayingQueue = true; lastText = text;
   currentMessageId = messageId; currentRawText = rawText;
-  currentAbort = (typeof AbortController!=='undefined') ? new AbortController() : null;
   const recPrev = messageId!=null ? (messageState.get(messageId)||{}) : {};
   if (messageId!=null) messageState.set(messageId, {...recPrev, state:'generating', rawText, text, blob: recPrev.blob||null});
-  updateStatus('generating', { text, preview: preview30(text), messageId });
-  toast('info', '正在生成语音…');
   if (messageId!=null) ensureMsgIcon(messageId);
+  toast('info', '正在生成语音…');
+
+  // ---- v1.6.0 边播边预生成流水线 ----
+  // 长文仍按句切成每段最多 400 字（splitText 不变），合成顺序不变。
+  // 播放第 1 段时，后台同时预生成后面 1~2 段，合成好的 blob 先存进 cache，
+  // 当前段播完直接播缓存好的下一段，不再现等 API；下一段还没合成完时只等那一段。
+  // 同时在途的合成请求最多 2 个（MAX_PREFETCH_CONCURRENT），不会一次全并发打 Fish。
+  const chunks = splitText(text);
+  const total = chunks.length;
+  const MAX_PREFETCH_CONCURRENT = 2;
+  const PREFETCH_LOOKAHEAD = 2; // 播放当前段时，提前合成后面 2 段
+  const cache = new Map(); // idx -> {state:'pending'|'ready'|'error', blob, error, promise, controller}
+  prefetchCache = cache;
+  let nextToStart = 0;
+  let inFlight = 0;
+  let currentPlayIdx = 0;
+  let nowPlaying = false;
+  const failedChunks = []; // {idx, reason} 只记失败的那一段，不牵连已播完的段
+  const isStale = () => stopRequested || mySeq !== speakSeq;
+
+  function reportPipelineStatus() {
+    let pendingIdx = -1;
+    cache.forEach((entry, i) => { if (entry.state === 'pending' && i > pendingIdx) pendingIdx = i; });
+    const synthPart = pendingIdx >= 0 ? `正在合成（${pendingIdx + 1}/${total}）…` : '';
+    let label, status;
+    if (nowPlaying) {
+      status = 'playing';
+      label = synthPart ? `${synthPart} 播放中（${currentPlayIdx + 1}/${total}）` : `播放中（${currentPlayIdx + 1}/${total}）`;
+    } else {
+      status = 'generating';
+      const waitIdx = Math.min(currentPlayIdx, total - 1);
+      label = `正在合成（${waitIdx + 1}/${total}）…`;
+    }
+    updateStatus(status, { preview: preview30(text), messageId, label, detail: label });
+    setStatus(label);
+  }
+
+  function startChunk(i) {
+    if (i >= total || cache.has(i)) return cache.get(i);
+    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    if (controller) activeSynthControllers.add(controller);
+    if (i === 0) currentAbort = controller;
+    inFlight++;
+    const entry = { state: 'pending', blob: null, error: null, controller, promise: null };
+    entry.promise = synthesize(chunks[i], controller ? controller.signal : undefined)
+      .then(blob => { entry.state = 'ready'; entry.blob = blob; return blob; })
+      .catch(err => { entry.state = 'error'; entry.error = err; throw err; })
+      .finally(() => {
+        inFlight--;
+        if (controller) activeSynthControllers.delete(controller);
+        if (!isStale()) { pumpPrefetch(); if (nowPlaying) reportPipelineStatus(); }
+      });
+    entry.promise.catch(() => {}); // 后台预生成的失败先吞掉，轮到那一段播放时再统一报错，避免未处理 rejection
+    cache.set(i, entry);
+    return entry;
+  }
+
+  function pumpPrefetch() {
+    if (isStale()) return;
+    const upto = Math.min(total - 1, currentPlayIdx + PREFETCH_LOOKAHEAD);
+    while (inFlight < MAX_PREFETCH_CONCURRENT && nextToStart <= upto && nextToStart < total) {
+      startChunk(nextToStart);
+      nextToStart++;
+    }
+  }
+
+  async function waitEntry(i) {
+    // 并发已满、这一段还没轮到启动时，等前面的请求腾出位置再启动它
+    while (!cache.has(i)) {
+      if (isStale()) return null;
+      pumpPrefetch();
+      if (cache.has(i)) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    return cache.get(i);
+  }
+
   try {
-    const chunks = splitText(text);
-    let lastPlayedBlob = null;
-    for (let idx=0; idx<chunks.length; idx++) {
-      const chunk = chunks[idx];
-      if (stopRequested || mySeq !== speakSeq) { console.log('[Fish Audio TTS] 合成已被新消息打断，停止旧队列 seq=', mySeq); break; }
-      updateStatus('generating', { text: chunk, preview: preview30(text), messageId });
-      setStatus(`正在合成（${idx + 1}/${chunks.length}）…`);
-      const blob = await synthesize(chunk, currentAbort ? currentAbort.signal : undefined);
-      if (stopRequested || mySeq !== speakSeq) break;
-      lastPlayedBlob = blob; lastBlob = blob;
-      if (messageId!=null) { const r=messageState.get(messageId)||{}; messageState.set(messageId, {...r, blob, text, rawText}); }
-      updateStatus('playing', { preview: preview30(text), messageId });
-      toast('info', '播放中');
-      setStatus('正在播放…');
+    pumpPrefetch();
+    reportPipelineStatus();
+    for (let idx = 0; idx < total; idx++) {
+      if (isStale()) { console.log('[Fish Audio TTS] 合成已被新消息打断，停止旧队列 seq=', mySeq); break; }
+      currentPlayIdx = idx; nowPlaying = false;
+      pumpPrefetch();
+      reportPipelineStatus();
+      const entry = await waitEntry(idx);
+      if (!entry || isStale()) break;
+      let blob = null;
+      try {
+        blob = await entry.promise;
+      } catch (e) {
+        if ((e && e.name === 'AbortError') || isStale()) { console.log('[Fish Audio TTS] 预生成请求已取消（被打断）第', idx + 1, '段'); break; }
+        // 只报这一段的错：记下来、状态区显示这一段的失败原因，后面的段继续
+        const reason = (e && e.message) || String(e);
+        failedChunks.push({ idx, reason });
+        console.error(`[Fish Audio TTS] 第 ${idx + 1}/${total} 段合成失败：${reason}`);
+        updateStatus('error', { error: `第 ${idx + 1}/${total} 段合成失败：${reason}`, preview: preview30(text), messageId });
+        toast('error', `第 ${idx + 1}/${total} 段生成失败：${reason}`);
+        continue;
+      }
+      if (isStale()) break;
+      lastBlob = blob;
+      if (messageId != null) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, blob, text, rawText }); }
+      nowPlaying = true;
+      pumpPrefetch(); // 播放这一段的同时，后台继续预生成后面的段
+      reportPipelineStatus();
       await playBlob(blob, mySeq);
+      nowPlaying = false;
       if (mySeq !== speakSeq) break;
     }
     if (!stopRequested && mySeq === speakSeq) {
-      updateStatus('done', { preview: preview30(text), messageId });
-      toast('success', '播放完成');
-      setStatus('播放完成', 'ok');
+      if (failedChunks.length) {
+        // 有段失败时，最终状态只指向失败的那一段，不把已播完的段算成失败
+        const lastFail = failedChunks[failedChunks.length - 1];
+        const failText = failedChunks.map(f => `第 ${f.idx + 1}/${total} 段`).join('、') + `合成失败：${lastFail.reason}`;
+        updateStatus('error', { error: failText, preview: preview30(text), messageId });
+        setStatus(failText, 'error');
+      } else {
+        updateStatus('done', { preview: preview30(text), messageId });
+        toast('success', '播放完成');
+        setStatus('播放完成', 'ok');
+      }
     } else if (mySeq === speakSeq && stopRequested) {
       updateStatus('idle', { preview: preview30(text), messageId: null });
     }
   } catch (e) {
-    if (e && (e.name==='AbortError')) { console.log('[Fish Audio TTS] 合成请求已取消（被新消息打断）'); return; }
+    if (e && (e.name === 'AbortError')) { console.log('[Fish Audio TTS] 合成请求已取消（被新消息打断）'); return; }
     if (mySeq !== speakSeq) { console.log('[Fish Audio TTS] 旧队列失败已忽略（已被新消息取代）', e); return; }
     const reason = e.message || String(e);
     updateStatus('error', { error: reason, preview: preview30(text), messageId });
     setStatus(reason, 'error');
     toast('error', '生成失败：' + reason);
-  } finally { if (mySeq===speakSeq) isPlayingQueue = false; }
+  } finally { if (mySeq === speakSeq) { isPlayingQueue = false; nowPlaying = false; } }
 }
 
 // ---- 事件：角色回复自动朗读 ----
@@ -877,5 +984,5 @@ jQuery(async () => {
   ensureFloatBar();
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v1.5.0');
+  console.log('[Fish Audio TTS] 已加载 v1.6.0');
 });
