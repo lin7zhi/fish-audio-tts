@@ -1,4 +1,5 @@
-// Fish Audio TTS - SillyTavern Extension v2.3.0
+// Fish Audio TTS - SillyTavern Extension v2.3.1
+// v2.3.1: 修「怎么不生成了、一直空闲、手动生成也是」 — speak() 一进门就立即 updateStatus('generating')，不再等第一段预生成完成、也不再只在缓存没命中时才改状态，生成全程都显示正在生成；没填 API Key 时不进预生成，直接在状态区和浮动条显示「生成失败：还没填 API Key」并弹提示（重新装插件后 Key 可能被清空，要重新去设置里粘贴）；清理后正文为空（只有思维链）显示「已跳过」、分段结果 0 段显示「分段失败：正文为空」，都不再静默返回留空闲；合成失败保留最后一段的失败原因（401/402/429/422/网络失败等）在状态区、浮动条显示「生成失败：原因」，不再回到空闲。手动生成一开始先弹「正在找最后一条角色消息…」。其余功能不变：按交替次数生成、引号里少于 5 个字归正文、多音声保存切换、常驻可收起悬浮窗、暂停/停止/手动生成/±10 秒、user 换人设名、自动识别情绪、去掉思维链
 // v2.3.0: 还是交替生成吧 — 取消 v2.2.0 的正文一次、对话一次、播时按时间戳切交替播，回到按交替次数生成：整条消息按正文/对话类型换段，正文变对话、对话变正文就换一段，每一段单独调一次 Fish（普通接口 POST /v1/tts）、用那一段自己的音声/速度合成，按原文顺序一段一段接着播；交替 2 次就 2 次、交替 5 次就 5 次；不再调带时间戳接口、不再按时间戳切音频；没设正文对话分开时整条只生成一次；取消 800 字切块不变，只有整段超过 Fish 10,000 字符上限才按上限兜底切；边播边预生成保留（第一段播时后台提前生成后面 1~2 段，并发最多 2 个）
 // v2.2.0: （已被 v2.3.0 取消）正文一次、对话一次、播时按时间戳切交替播
 // v2.1.0: 取消 800 字切块，全部生成 — 不再按 800 字把长文切成多段，整条消息按正文/对话类型一次生成完（Fish API 一次最多 10,000 字符，整条消息一般都在范围内，直接一次发过去）；没设正文对话分开（开关关了、或两组音声/速度都一样）时整条只调一次 Fish、只生成一次、只播一段；设了分开时把连续同类型合并成一大段再生成，正文变对话、对话变正文才换一段，一条消息通常正文一段+对话一段共两次，交替多就按交替次数算，不再按 800 字多切；只有整段超过 10,000 字符时才按 10,000 上限兜底切；边播边预生成保留（第一段播时后台提前生成第二段，只有一段时不用预生成）
@@ -562,6 +563,8 @@ function seekBy(delta){
   updateProgressDisplay();
 }
 function manualGenerate(){
+  // v2.3.1：点手动生成先立刻给反馈，不要点了没反应、状态还停在空闲
+  toast('info','正在找最后一条角色消息…');
   try{
     const ctx=SillyTavern.getContext(); const chat=ctx&&ctx.chat;
     if(!chat||!chat.length){ toast('warning','还没有聊天消息可生成'); return; }
@@ -570,7 +573,11 @@ function manualGenerate(){
       if(m && m.mes && !m.is_user && !m.is_system){ speak(m.mes, i); return; }
     }
     toast('warning','没有找到角色消息');
-  }catch(e){ toast('error','手动生成失败：'+(e.message||String(e))); }
+  }catch(e){
+    const reason='手动生成失败：'+(e.message||String(e));
+    try{ updateStatus('error',{error:reason,messageId:null}); }catch(_){}
+    toast('error',reason);
+  }
 }
 
 
@@ -1032,7 +1039,7 @@ function ttsHeaders() {
 }
 async function synthesize(text, signal, voiceOpts = {}) {
   const s = getSettings();
-  if (!s.apiKey) throw new Error('还没填 API Key：请到扩展设置里填 Fish Audio 的 API Key。');
+  if (!s.apiKey || !String(s.apiKey).trim()) throw new Error('还没填 API Key：请到扩展设置里粘贴 Fish Audio 的 API Key。重新装插件后 Key 可能被清空，要重新去设置里粘贴。');
   // 注意：s3-pro-free 不要带 latency 参数，这里全程不传 latency
   const res = await fetch(API_URL, { method: 'POST', signal, headers: ttsHeaders(), body: JSON.stringify(buildTtsBody(text, voiceOpts)) });
   if (!res.ok) throw new Error(errorMessage(res.status));
@@ -1072,17 +1079,20 @@ function stopAudio(clearQueue = true) {
   if (currentObjectUrl) { URL.revokeObjectURL(currentObjectUrl); currentObjectUrl = null; }
 }
 async function speak(rawText, messageId = null) {
+  // v2.3.1：一进 speak() 就立刻显示正在生成，不要等第一段预生成完成才改状态。
+  // 旧做法第一段先 startPrefetch 再进循环，循环里只有缓存没命中才改状态，
+  // 预生成那段时间状态一直停在空闲，看着像没生成。
+  updateStatus('generating', { preview: preview30(String(rawText || '')), messageId, label: '正在生成语音…', detail: '正在生成语音…' });
   const text = cleanText(rawText);
   if (!text) {
-    if (rawText && String(rawText).trim()) {
-      if (messageId != null) {
-        const prev = messageState.get(messageId) || {};
-        messageState.set(messageId, { ...prev, state: 'skipped', rawText, text: '' });
-      }
-      updateStatus('skipped', { preview: '', messageId });
-      setStatus('已跳过：只有思维链，无正文可读');
-      console.log('[Fish Audio TTS] 已跳过：只有思维链，无正文可读');
+    // v2.3.1：清理后正文为空（只有思维链）一律显示已跳过，不再静默留空闲
+    if (messageId != null) {
+      const prev = messageState.get(messageId) || {};
+      messageState.set(messageId, { ...prev, state: 'skipped', rawText, text: '' });
     }
+    updateStatus('skipped', { preview: '', messageId });
+    setStatus('已跳过：只有思维链，无正文可读');
+    console.log('[Fish Audio TTS] 已跳过：只有思维链，无正文可读');
     return;
   }
   cancelCurrent('新消息开始合成');
@@ -1095,11 +1105,28 @@ async function speak(rawText, messageId = null) {
   toast('info', '正在生成语音…');
   const isStale = () => stopRequested || mySeq !== speakSeq;
   try {
+    // v2.3.1：正式开始前再确认一次状态是正在生成（cancelCurrent 不改状态，这里兜住）
+    updateStatus('generating', { preview: preview30(text), messageId, label: '正在生成语音…', detail: '正在生成语音…' });
+    // v2.3.1：没填 API Key 不进预生成，直接报错给用户看。
+    // 重新装插件后设置里的 Key 可能被清空，这是最常见的「一直空闲、不生成」。
+    let apiKeyNow = '';
+    try { apiKeyNow = String(getSettings().apiKey || '').trim(); } catch (_) {}
+    if (!apiKeyNow) {
+      throw new Error('还没填 API Key：请到扩展设置里粘贴 Fish Audio 的 API Key。重新装插件后 Key 可能被清空，要重新去设置里粘贴。');
+    }
     // v2.3.0：按交替次数分段 — 没设分开时只有一段；设了分开时正文/对话
     // 类型变了才换一段；不按字数切块，超过 10,000 字符才兜底切。
     const segments = splitTextTyped(text);
     const total = segments.length;
-    if (!total) return;
+    if (!total) {
+      // v2.3.1：0 段不再静默 return（旧写法状态会停在空闲/上一条），明确报分段失败
+      const segErr = '分段失败：正文为空';
+      if (messageId != null) { const r0 = messageState.get(messageId) || {}; messageState.set(messageId, { ...r0, state: 'error', rawText, text }); }
+      updateStatus('error', { error: segErr, preview: preview30(text), messageId });
+      setStatus(segErr, 'error');
+      toast('error', '生成失败：' + segErr);
+      return;
+    }
     // 边播边预生成：每段的合成 Promise 先放进 prefetchCache，后台先跑；
     // 播放当前段时提前启动后面 1~2 段，并发最多 2 个。
     const cache = prefetchCache;
@@ -1121,8 +1148,10 @@ async function speak(rawText, messageId = null) {
     for (let idx = 0; idx < total; idx++) {
       if (isStale()) break;
       const seg = segments[idx];
-      if (!cache.has(idx)) {
-        const label = `正在合成（${idx + 1}/${total}）…`;
+      // v2.3.1：等每一段合成时都显示正在生成（不管这段是不是预生成缓存命中的），
+      // 等待期间状态不能停在空闲或上一段的播放中
+      {
+        const label = total > 1 ? `正在合成（${idx + 1}/${total}）…` : '正在生成语音…';
         updateStatus('generating', { preview: preview30(text), messageId, label, detail: label });
         setStatus(label);
       }
@@ -1152,8 +1181,11 @@ async function speak(rawText, messageId = null) {
     }
     if (!isStale()){
       if (failed.length){
+        // v2.3.1：有段失败就把最后一段的失败原因留在状态区/浮动条（生成失败：原因），
+        // 不管是全部失败还是只有一段失败，都不要回到空闲把原因冲掉
         const f = failed[failed.length - 1];
         const t = `第 ${f.idx + 1}/${total} 段（${typeLabel(f.type)}段）合成失败：${f.reason}`;
+        if (messageId != null) { const rf = messageState.get(messageId) || {}; messageState.set(messageId, { ...rf, state: 'error', rawText, text }); }
         updateStatus('error', { error: t, preview: preview30(text), messageId }); setStatus(t, 'error');
         toast('error', '生成失败：' + t);
       } else { updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
@@ -1292,5 +1324,5 @@ jQuery(async () => {
   ensureFloatBar();
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v2.3.0');
+  console.log('[Fish Audio TTS] 已加载 v2.3.1');
 });
