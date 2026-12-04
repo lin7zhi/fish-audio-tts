@@ -54,6 +54,14 @@
       </label>
       <small>默认开。开着时：*轻笑*、（叹气）这类动作里的情绪词会转成 [laughing]、[sighing] 等标签，整段没标签时按关键词在句首补一个。关了就只保留原文自带的方括号标签。正文里独立的 user 会自动换成你当前的人设名再读。</small>
 
+      <div class="fish-tts-think-panel">
+        <div class="fish-tts-think-title">思维链不读</div>
+        <small>合成前会把下面这些块连标签带里面的文字整块删掉，只读正文对话：&lt;think&gt;、&lt;thinking&gt;、&lt;reasoning&gt;、&lt;thought&gt;、&lt;chain_of_thought&gt;，还有 &lt;tool_call&gt;、&lt;function_call&gt;、&lt;details&gt;、&lt;summary&gt; 这类隐藏块；没写完、没闭合的 &lt;think&gt; 开头也会删到那一段结束。以前只删标签本身、文字留下来了，所以思维链才会被读出来，现在改成整块删除。如果一整条消息删完只剩空的，就不会合成，状态区会显示「已跳过：只有思维链，无正文可读」，不会弹失败。</small>
+        <label for="fish_tts_custom_strip_tags" style="margin-top:10px;">自定义要去掉的标签名</label>
+        <input id="fish_tts_custom_strip_tags" type="text" class="text_pole" placeholder="例如：cot, inner_monologue" />
+        <small>如果你的模型把思维链写成别的格式，用的是上面没有的标签名（比如 &lt;cot&gt;…&lt;/cot&gt;），把标签名填到这里就行，不用写尖括号，多个用逗号隔开，填完会和上面那些一样整块删掉。如果它是以「思考：」开头单独成段的，把「思考」两个字填进来，那一段也会整段去掉。</small>
+      </div>
+
       <div class="fish-tts-actions">
         <button id="fish_tts_test_btn" class="menu_button">测试朗读</button>
         <button id="fish_tts_stop_btn" class="menu_button">停止播放</button>

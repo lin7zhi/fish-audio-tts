@@ -74,6 +74,17 @@
 .fish-tts-badge-playing { color: #7be495; border-color: rgba(123,228,149,0.55); background: rgba(123,228,149,0.12); }
 .fish-tts-badge-done { color: #7be495; border-color: rgba(123,228,149,0.55); background: rgba(123,228,149,0.10); }
 .fish-tts-badge-error { color: #ff7b7b; border-color: rgba(255,123,123,0.6); background: rgba(255,123,123,0.12); }
+.fish-tts-badge-skipped { color: #b8b8b8; border-color: rgba(160,160,160,0.55); background: rgba(160,160,160,0.12); }
+/* 思维链不读说明区 v1.3.0 */
+.fish-tts-think-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(127,127,127,0.35);
+  background: rgba(127,127,127,0.08);
+}
+.fish-tts-think-title { font-weight: 700; margin-bottom: 6px; }
+.fish-tts-msg-btn[data-state="skipped"] { color: #999; }
 /* 浮动状态条 */
 #fish-tts-float {
   position: fixed; right: 16px; bottom: 16px; z-index: 9999;

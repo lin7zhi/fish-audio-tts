@@ -1,5 +1,6 @@
-// Fish Audio TTS - SillyTavern Extension v1.2.0
+// Fish Audio TTS - SillyTavern Extension v1.3.0
 // 角色回复自动调用 Fish Audio 合成语音并播放
+// v1.3.0: 思维链不读 — 合成前整块删除 <think> 等推理/隐藏块，只剩思维链时跳过不合成
 // v1.2.0: 状态反馈 — 设置面板状态区 / toastr / 右下角浮动条 / 消息旁喇叭图标 / 新消息打断旧音频
 const extensionName = 'fish-audio-tts';
 const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
@@ -14,6 +15,7 @@ const defaultSettings = {
   autoplay: true,
   onlyCharacter: true,
   autoEmotion: true,
+  customStripTags: '',
 };
 
 let currentAudio = null;
@@ -29,7 +31,7 @@ let currentAbort = null;
 let currentMessageId = null;
 let currentRawText = '';
 let floatHideTimer = null;
-const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', error: '生成失败', done: '已完成' };
+const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', error: '生成失败', done: '已完成', skipped: '已跳过：只有思维链，无正文可读' };
 let currentStatus = { status: 'idle', label: '空闲', preview: '', time: '', error: '', messageId: null };
 const messageState = new Map(); // messageId -> {state, rawText, blob, text}
 function fmtTime(d){ try{ return new Date(d||Date.now()).toLocaleString(); }catch(_){ return ''; } }
@@ -60,6 +62,7 @@ function renderFloatBar(){
   else if(currentStatus.status==='playing'){ el.classList.add('fish-tts-float-show','fish-tts-float-playing'); icon.innerHTML='🔊'; txt.textContent='播放中'; }
   else if(currentStatus.status==='error'){ el.classList.add('fish-tts-float-show','fish-tts-float-error'); icon.innerHTML='⚠'; txt.textContent='生成失败：'+(currentStatus.error||'未知错误'); }
   else if(currentStatus.status==='done'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='✓'; txt.textContent='已完成'; clearTimeout(floatHideTimer); floatHideTimer=setTimeout(()=>el.classList.remove('fish-tts-float-show'),3000); }
+  else if(currentStatus.status==='skipped'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='⊘'; txt.textContent='已跳过：只有思维链，无正文可读'; clearTimeout(floatHideTimer); floatHideTimer=setTimeout(()=>el.classList.remove('fish-tts-float-show'),3000); }
   else { el.classList.remove('fish-tts-float-show'); }
 }
 function findMessageEl(messageId){
@@ -85,8 +88,9 @@ function setMsgIconState(messageId, state){
   if(state==='generating') btn.innerHTML='<span class="fish-tts-msg-spinner"></span>';
   else if(state==='playing') btn.innerHTML='🔊';
   else if(state==='error') btn.innerHTML='!';
+  else if(state==='skipped') btn.innerHTML='⊘';
   else btn.innerHTML='🔊';
-  btn.title= state==='error' ? '生成失败，点击重试' : state==='generating' ? '正在生成语音，点击停止' : '点击重播';
+  btn.title= state==='error' ? '生成失败，点击重试' : state==='generating' ? '正在生成语音，点击停止' : state==='skipped' ? '已跳过：只有思维链，无正文可读' : '点击重播';
 }
 async function onMsgIconClick(messageId){
   const rec=messageState.get(messageId);
@@ -125,6 +129,7 @@ function updateStatus(status, opts={}){
     else if(status==='playing') setMsgIconState(opts.messageId,'playing');
     else if(status==='error') setMsgIconState(opts.messageId,'error');
     else if(status==='done') setMsgIconState(opts.messageId,'done');
+    else if(status==='skipped') setMsgIconState(opts.messageId,'skipped');
   }
 }
 function cancelCurrent(reason){
@@ -212,6 +217,59 @@ function detectFallbackTag(text) {
   return '';
 }
 
+// ---- 思维链 / 隐藏块整块删除（v1.3.0，必须在任何标签清理之前做）----
+// 为什么不能只删标签：旧做法用 /<[^>]+>/ 只删掉 <think> 这个标签本身，
+// 里面的思维链文字会留下来被读出来。这一步改成连标签带内容整块删掉。
+const BUILTIN_STRIP_TAGS = [
+  'think', 'thinking', 'reasoning', 'thought', 'chain_of_thought',
+  'tool_call', 'function_call', 'details', 'summary',
+];
+function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function getCustomStripTokens() {
+  try {
+    const custom = getSettings().customStripTags || '';
+    return String(custom).split(/[,，、;；\s]+/)
+      .map(t => t.trim().replace(/^<\/?/, '').replace(/\/?>$/, '').replace(/^\/+|\/+$/g, '').trim())
+      .filter(Boolean);
+  } catch (_) { return []; }
+}
+function getStripTags() {
+  const tags = [...BUILTIN_STRIP_TAGS];
+  for (const t of getCustomStripTokens()) {
+    const name = t.toLowerCase();
+    if (/^[a-z0-9_-]+$/i.test(name) && !tags.includes(name)) tags.push(name);
+  }
+  // 长的先处理，避免 thought 先吃掉 chain_of_thought、think 先吃掉 thinking
+  tags.sort((a, b) => b.length - a.length);
+  return tags;
+}
+function stripHiddenBlocks(raw) {
+  let text = String(raw || '');
+  const tags = getStripTags();
+  // 1. 闭合块：<tag ...> ... </tag> 整块删掉（不区分大小写、跨行）
+  for (const tag of tags) {
+    const esc = escapeRegExp(tag);
+    text = text.replace(new RegExp(`<${esc}\\b[^>]*>[\\s\\S]*?<\\/${esc}\\s*>`, 'gi'), '\n');
+  }
+  // 2. 未闭合的残留开头：<think> / <thinking> / <reasoning> 等
+  //    从开头标签删到段落结束（空行处）或全文结束，后面的正文保留
+  for (const tag of tags) {
+    const esc = escapeRegExp(tag);
+    text = text.replace(new RegExp(`<${esc}\\b[^>]*>[\\s\\S]*?(?=(?:\\r?\\n)[ \\t]*(?:\\r?\\n)|$)`, 'gi'), '\n');
+    // 3. 落单的开 / 闭标签本身也清掉
+    text = text.replace(new RegExp(`<\\/?${esc}\\b[^>]*>`, 'gi'), ' ');
+  }
+  // 4. 自定义的段落标记：例如加了「思考」，则以「思考：」开头的那一段整段删到空行处
+  for (const token of getCustomStripTokens()) {
+    if (/^[a-z0-9_-]+$/i.test(token)) continue; // 纯标签名已在上面按标签处理
+    const esc = escapeRegExp(token);
+    text = text.replace(new RegExp(`(^|\\n)[ \\t]*${esc}[ \\t]*[:：][\\s\\S]*?(?=(?:\\r?\\n)[ \\t]*(?:\\r?\\n)|$)`, 'g'), '$1');
+  }
+  // 5. 清理删完留下的多余空行
+  text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return text;
+}
+
 // ---- 文本清理：保留 Fish 情感标签，去掉 Markdown / 动作描写 ----
 const FISH_TAGS = [
 'excited','laughing','laughing out loud','whispering','break','angry','sad',
@@ -224,7 +282,9 @@ if (!raw) return '';
 let autoEmotion = true;
 try { autoEmotion = getSettings().autoEmotion !== false; } catch (_) {}
 let hasEmotionTag = false;
-let text = replaceUserName(String(raw));
+// 0. 最先整块去掉思维链 / 推理 / 工具调用等隐藏块，只留正文对话
+//    必须排在 user 换名、Fish 标签保护和 HTML 标签清理之前
+let text = replaceUserName(stripHiddenBlocks(String(raw)));
 // 1. 保护 Fish 标签
 const saved = [];
 text = text.replace(/\[([a-zA-Z][a-zA-Z\s]{0,30})\]/g, (m, inner) => {
@@ -357,7 +417,19 @@ function stopAudio(clearQueue = true) {
 
 async function speak(rawText, messageId = null) {
   const text = cleanText(rawText);
-  if (!text) return;
+  if (!text) {
+    // 去掉思维链后什么都不剩：不合成、不弹失败，只在状态区标为已跳过
+    if (rawText && String(rawText).trim()) {
+      if (messageId != null) {
+        const prev = messageState.get(messageId) || {};
+        messageState.set(messageId, { ...prev, state: 'skipped', rawText, text: '' });
+      }
+      updateStatus('skipped', { preview: '', messageId });
+      setStatus('已跳过：只有思维链，无正文可读');
+      console.log('[Fish Audio TTS] 已跳过：只有思维链，无正文可读');
+    }
+    return;
+  }
   // 新消息先停掉上一条还在生成/播放的音频，状态切到新消息
   cancelCurrent('新消息开始合成');
   const mySeq = speakSeq;
@@ -448,6 +520,7 @@ function loadSettingsUI() {
   $('#fish_tts_autoplay').prop('checked', !!s.autoplay);
   $('#fish_tts_only_character').prop('checked', !!s.onlyCharacter);
   $('#fish_tts_auto_emotion').prop('checked', s.autoEmotion !== false);
+  $('#fish_tts_custom_strip_tags').val(s.customStripTags || '');
   $('#fish_tts_paid_warning').toggle(s.model === 's3-pro');
 }
 
@@ -467,6 +540,7 @@ function bindSettingsUI() {
   $('#fish_tts_autoplay').on('change', function () { s.autoplay = $(this).prop('checked'); save(); });
   $('#fish_tts_only_character').on('change', function () { s.onlyCharacter = $(this).prop('checked'); save(); });
   $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
+  $('#fish_tts_custom_strip_tags').on('input', function () { s.customStripTags = $(this).val(); save(); });
   $('#fish_tts_test_btn').on('click', () => speak('你好，我是 Fish Audio 语音测试。[excited] 很高兴认识你！'));
   $('#fish_tts_stop_btn').on('click', () => { cancelCurrent('用户点击停止播放'); stopAudio(true); updateStatus('idle',{messageId:null}); setStatus('已停止播放'); toast('info','已停止播放'); });
   $('#fish_tts_replay_btn').on('click', async () => {
@@ -493,5 +567,5 @@ jQuery(async () => {
   bindEvents();
   updateStatus('idle', { preview: '', messageId: null });
   ensureFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v1.2.0');
+  console.log('[Fish Audio TTS] 已加载 v1.3.0');
 });
