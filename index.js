@@ -1,8 +1,9 @@
-// Fish Audio TTS - SillyTavern Extension v1.7.0
+// Fish Audio TTS - SillyTavern Extension v1.8.0
 // 角色回复自动调用 Fish Audio 合成语音并播放
 // v1.5.0: 悬浮窗常驻（空闲也显示状态+当前音声名、不再自动消失）/ 可收起成小圆 pill（喇叭+状态点、状态记住）/ pill 可拖动且与展开共用位置记忆、拖动不误触展开
 // v1.6.0: 边播边预生成 — 播放当前段时后台提前合成后面 2 段并缓存（并发最多 2 个），段间不用等 API；停止/新消息打断时取消预生成并清缓存；单段失败只报那一段；状态区同时显示合成进度和播放进度
 // v1.7.0: 切块改为每段最多 800 字；正文/对话分音声分速度 — 引号内为对话、引号外为正文，按引号边界切成小段、各用自己的音声和速度合成再顺序播放；分开开关默认开，音声没填回退主音声、速度没填用 1.0；失败写清是正文段还是对话段
+// v1.8.0: 修 v1.7.0 切得太碎 — 不再每遇到一个引号就单独合成一段。先按引号分出正文/对话小段，再把连续同类型小段合并到接近 800 字才合成一段，只有类型真的变了才换段；两组音声+速度实际一样时完全不按引号切、直接按 800 字切块；不超过 20 字的很短小段（如只有几个字的对话）不单独合成，并入前一段（开头的小段并入后一段），避免几秒钟一段
 // v1.4.0: 多音声保存切换 / 悬浮窗可拖动并记住位置 / 暂停继续、停止生成、手动生成、快进后退10秒+进度时间
 // v1.3.0: 思维链不读 — 合成前整块删除 <think> 等推理/隐藏块，只剩思维链时跳过不合成
 // v1.2.0: 状态反馈 — 设置面板状态区 / toastr / 右下角浮动条 / 消息旁喇叭图标 / 新消息打断旧音频
@@ -709,14 +710,80 @@ function splitByDialogue(text){
   flush(inDialogue ? 'dialogue' : 'narration');
   return parts.filter(p => p.text && p.text.trim()).map(p => ({ text: p.text, type: p.type }));
 }
+// ---- v1.8.0 合并：连续同类型先合并到接近 800 字再切块，不要每遇到一个引号就单独合成 ----
+// v1.7.0 的做法是每个引号小段各自再按 800 字切块、各自发一个请求：
+// 一句短对话、一小段正文都会单独成一段，所以段数变多、每段时长反而从约 1:29 掉到约 0:58。
+// v1.8.0 改成三步：
+//   1) 先合并连续同类型小段（splitByDialogue 本身按引号交替出段，中间只隔着空段 /
+//      很短小段时也会出现连续同类型，合并后统一再按 800 字按句切）；
+//   2) 很短的小段（见 SHORT_SEGMENT_MAX）并入邻段，不单独合成；
+//   3) 合并完的每组再用 splitText 按句切成每段最多 maxLen 字。
+const SHORT_SEGMENT_MAX = 20; // 不超过 20 字的小段不单独合成（例如只有几个字的对话）
+function mergeConsecutiveSameType(parts){
+  const out = [];
+  for (const part of parts) {
+    if (!part || !part.text || !part.text.trim()) continue;
+    const last = out[out.length - 1];
+    if (last && last.type === part.type) last.text += part.text;
+    else out.push({ text: part.text, type: part.type });
+  }
+  return out;
+}
+function absorbShortSegments(groups){
+  if (groups.length <= 1) return groups;
+  const out = [];
+  let pending = ''; // 开头没有前一段可并的短小段文字，先攒着并入后一段
+  for (const group of groups) {
+    const isShort = group.text.trim().length <= SHORT_SEGMENT_MAX;
+    if (isShort) {
+      if (out.length) {
+        // 并入前一段：文字按原顺序接在前一段后面，音声/速度用前一段那一组
+        out[out.length - 1].text += group.text;
+      } else {
+        pending += group.text;
+      }
+      continue;
+    }
+    let merged = { text: pending + group.text, type: group.type };
+    pending = '';
+    const last = out[out.length - 1];
+    // 短小段被并掉后，前后可能变成连续同类型，再合并一次，不要在同类型内部断开
+    if (last && last.type === merged.type) last.text += merged.text;
+    else out.push(merged);
+  }
+  if (pending) {
+    // 全文只剩短小段时，保留成一段（用第一组的原类型），不要丢字
+    if (out.length) out[out.length - 1].text += pending;
+    else out.push({ text: pending, type: groups[0].type });
+  }
+  return out;
+}
+function splitVoicesAreIdentical(){
+  // 正文组和对话组实际生效的音声 + 速度都一样时，按引号切分没有任何区别：
+  // resolveVoiceForType 已经处理了回退（没填回退主音声、速度没填用 1.0），
+  // 所以没填第二组、或两组填成一样，都会在这里判成一样。
+  try {
+    const n = resolveVoiceForType('narration');
+    const d = resolveVoiceForType('dialogue');
+    return String(n.referenceId || '') === String(d.referenceId || '')
+      && parseSpeed(n.speed) === parseSpeed(d.speed);
+  } catch (_) { return false; }
+}
 function splitTextTyped(text, maxLen = 800){
   const s = getSettings();
-  if (!s.splitVoices) {
+  if (!s.splitVoices || splitVoicesAreIdentical()) {
+    // 没开分音声，或两组音声/速度实际一样：完全不按引号切，直接按 800 字切块
     return splitText(text, maxLen).map(chunk => ({ text: chunk, type: 'narration' }));
   }
+  // 1) 按引号分出正文/对话小段
+  const parts = splitByDialogue(text);
+  // 2) 连续同类型先合并，再把很短的小段并入邻段，最后再合并一次连续同类型
+  const groups = absorbShortSegments(mergeConsecutiveSameType(parts));
+  // 3) 每组合并到接近 800 字后，再按句切成每段最多 800 字；
+  //    只有类型真的变了（正文<->对话，即音声/速度真的换了）才换一段
   const out = [];
-  for (const part of splitByDialogue(text)) {
-    for (const chunk of splitText(part.text, maxLen)) out.push({ text: chunk, type: part.type });
+  for (const group of groups) {
+    for (const chunk of splitText(group.text, maxLen)) out.push({ text: chunk, type: group.type });
   }
   return out.filter(c => c.text && c.text.trim());
 }
@@ -834,8 +901,8 @@ async function speak(rawText, messageId = null) {
   if (messageId!=null) ensureMsgIcon(messageId);
   toast('info', '正在生成语音…');
 
-  // ---- v1.6.0 边播边预生成流水线 / v1.7.0 正文对话分音声 ----
-  // 长文按句切成每段最多 800 字；开分音声时先按引号边界拆正文/对话小段，每小段用自己的音声和速度合成，顺序不变。
+  // ---- v1.6.0 边播边预生成流水线 / v1.7.0 正文对话分音声 / v1.8.0 同类型先合并 ----
+  // 长文按句切成每段最多 800 字；开分音声时先按引号边界拆正文/对话小段，再把连续同类型小段合并到接近 800 字才合成（splitTextTyped），只有类型真的变了才换段，很短的小段并入邻段，两组音声/速度一样时不按引号切，顺序不变。
   // 播放第 1 段时，后台同时预生成后面 1~2 段，合成好的 blob 先存进 cache，
   // 当前段播完直接播缓存好的下一段，不再现等 API；下一段还没合成完时只等那一段。
   // 同时在途的合成请求最多 2 个（MAX_PREFETCH_CONCURRENT），不会一次全并发打 Fish。
