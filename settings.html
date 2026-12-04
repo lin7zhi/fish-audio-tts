@@ -70,6 +70,15 @@
         <label for="fish_tts_dialogue_speed" style="margin-top:10px;">对话速度 <span id="fish_tts_dialogue_speed_value">1.0</span></label>
         <input id="fish_tts_dialogue_speed" type="range" min="0.5" max="2" step="0.1" value="1" />
         <small>两组速度默认都是 1.0。优先级：直接填的 reference_id &gt; 下拉选的已保存音声 &gt; 主音声。某一组没填音声就回退到主音声（上面「音色 reference_id」那个），速度没填或填 0 就用 1.0。某一段合成失败时，状态区会写清是正文段还是对话段失败。</small>
+
+        <label class="checkbox_label" style="margin-top:12px;">
+          <input id="fish_tts_onomatopoeia_as_narration" type="checkbox" checked />
+          <span>拟声词按正文读（v1.9.0）</span>
+        </label>
+        <small>默认开。引号里的拟声词、物品声（例如黏腻的“滋咕”水声）不再算对话，改用正文音声和正文速度读，并并入前后正文一起读、不会单独成段。判断：引号内容去掉标点后不超过 4 个字、或只有拟声字、或命中拟声词表（内置：滋咕、滋、啪、啪啪、咕、咕噜、噗、啪嗒、嘶、唔、嗯、啊、哈、呼、吱、嘎吱、哗、咚、砰、嗒、滴答、呼噜、咕嘟、滋滋、啪啪啪），任一成立就算拟声词。关了就回到原来：引号里都算对话。</small>
+        <label for="fish_tts_custom_onomatopoeia" style="margin-top:10px;">自定义拟声词（逗号隔开）</label>
+        <input id="fish_tts_custom_onomatopoeia" type="text" class="text_pole" placeholder="例如：咕叽, 吧嗒, 滋啦" />
+        <small>你填的词也按正文处理；词拆出的字也会算进拟声字集合。</small>
       </div>
 
       <div class="fish-tts-row">
