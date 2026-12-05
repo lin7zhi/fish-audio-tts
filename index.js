@@ -363,7 +363,8 @@ async function playSingleSegment(messageId, seg, quoteText){
 async function playDialogueQuote(messageId, quoteText){
   const q = String(quoteText || '').trim();
   if (!q) return;
-  // 1) 这段已经生成好：直接播这一段
+  // 1) v2.4.1：这段已经预先生成好（存在 messageState 里）：直接播这一段，
+  // 不重新调接口、不用等生成。只有真的还没生成过，才走下面现生成那一段。
   let seg = findStoredDialogueSegment(messageId, q);
   if (seg) { await playSingleSegment(messageId, seg, q); return; }
   // 2) 整条正在生成中：等它生成完，再播这一段（不另起请求、不打断）
@@ -1313,7 +1314,7 @@ async function speak(rawText, messageId = null, options = {}) {
     }
     // v2.4.0：只生成对话 / 生成完不自动播放
     let onlyDlg = false; let deferPlayback = false;
-    try { const st240 = getSettings(); onlyDlg = !!st240.onlyDialogue; deferPlayback = !!st240.noAutoplay && !(options && options.forcePlay); } catch (_) {}
+    try { const st240 = getSettings(); onlyDlg = !!st240.onlyDialogue; deferPlayback = (!!st240.noAutoplay || !!(options && options.pregen)) && !(options && options.forcePlay); } catch (_) {}
     // v2.3.0：按交替次数分段 — 没设分开时只有一段；设了分开时正文/对话
     // 类型变了才换一段；不按字数切块，超过 10,000 字符才兜底切。
     // v2.4.0：开了「只生成对话」就换成只挑对话的分段，正文不生成不读。
@@ -1431,7 +1432,14 @@ async function speak(rawText, messageId = null, options = {}) {
 // ---- 事件：角色回复自动朗读 ----
 function handleMessage(messageId) {
   const s = getSettings();
-  if (!s.autoplay) return;
+  // v2.4.1：预生成不再被「自动朗读」开关卡住。
+  // 以前一进来就 if (!s.autoplay) return：自动朗读一关就根本不生成，
+  // 对话只能等用户点文字时才现生成、现等。
+  // 现在：自动朗读关了、但「只生成对话」开着，照样调 speak() 预先生成对话，
+  // 只是带 pregen 标记、生成完不自动播，点对话时直接播存好的那段。
+  // autoplay 只决定生成完自动不自动播，不决定生不生成。
+  const pregenOnly = !s.autoplay && !!s.onlyDialogue;
+  if (!s.autoplay && !s.onlyDialogue) return;
   const context = SillyTavern.getContext();
   const chat = context.chat;
   if (!chat || messageId == null || !chat[messageId]) return;
@@ -1444,7 +1452,31 @@ function handleMessage(messageId) {
   spokenKeys.add(key);
   // 只保留最近 100 条去重记录
   if (spokenKeys.size > 100) spokenKeys.delete(spokenKeys.values().next().value);
-  speak(msg.mes, messageId);
+  speak(msg.mes, messageId, pregenOnly ? { pregen: true } : {});
+}
+
+// v2.4.1：打开「只生成对话」开关时，立刻对聊天里最后一条角色消息
+// 预先生成一次对话，不用等下一条新消息才开始。
+// 那条已经生成过（存着段）或正在生成/播放就不重复生成。
+function pregenerateLastDialogue() {
+  try {
+    const ctx = SillyTavern.getContext();
+    const chat = ctx && ctx.chat;
+    if (!chat || !chat.length) return;
+    for (let i = chat.length - 1; i >= 0; i--) {
+      const m = chat[i];
+      if (!m || !m.mes || m.is_user || m.is_system) continue;
+      const rec = messageState.get(i);
+      if (rec && Array.isArray(rec.segments) && rec.segments.length) return;
+      if (rec && (rec.state === 'generating' || rec.state === 'playing' || rec.state === 'ready')) return;
+      const key = `${i}:${m.mes.slice(0, 120)}`;
+      if (spokenKeys.has(key)) return;
+      spokenKeys.add(key);
+      if (spokenKeys.size > 100) spokenKeys.delete(spokenKeys.values().next().value);
+      speak(m.mes, i, { pregen: true });
+      return;
+    }
+  } catch (e) { console.warn('[Fish Audio TTS] 打开只生成对话时预生成最后一条失败', e); }
 }
 
 function bindEvents() {
@@ -1509,7 +1541,7 @@ function bindSettingsUI() {
   $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
   $('#fish_tts_custom_strip_tags').on('input', function () { s.customStripTags = $(this).val(); save(); });
   $('#fish_tts_split_voices').on('change', function () { s.splitVoices = $(this).prop('checked'); save(); });
-  $('#fish_tts_only_dialogue').on('change', function () { s.onlyDialogue = $(this).prop('checked'); if (s.onlyDialogue && !s.noAutoplay) { s.noAutoplay = true; $('#fish_tts_no_autoplay').prop('checked', true); } save(); });
+  $('#fish_tts_only_dialogue').on('change', function () { s.onlyDialogue = $(this).prop('checked'); if (s.onlyDialogue && !s.noAutoplay) { s.noAutoplay = true; $('#fish_tts_no_autoplay').prop('checked', true); } save(); if (s.onlyDialogue) pregenerateLastDialogue(); });
   $('#fish_tts_no_autoplay').on('change', function () { s.noAutoplay = $(this).prop('checked'); save(); });
   $('#fish_tts_play_dialogue_btn').on('click', () => playDialogue());
   $('#fish_tts_onomatopoeia_as_narration').on('change', function () { s.onomatopoeiaAsNarration = $(this).prop('checked'); save(); });
