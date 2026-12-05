@@ -1,4 +1,5 @@
-// Fish Audio TTS - SillyTavern Extension v2.4.2
+// Fish Audio TTS - SillyTavern Extension v2.4.3
+// v2.4.3: 修「生成好了点对话不触发播放，要点悬浮窗暂停再点播放才播放」和「生成好一条、点播放后，连续生成会暂停、不后台生」 — 两个修复：①点播不再打断后台生成：playSingleSegment / playMessageSegments 不再一进来就调那个会 abort 全部合成请求、把序号加一、把停止标志置上的全量取消，改成只停当前正在播的音频（stopPlaybackOnly：只结束当前播放队列和旧音频元素，不 abort 合成、不动 speakSeq、不置 stopRequested），speak() 的生成循环因此不会被点播打断，继续在后台一段接一段生成；新消息来了要打断旧生成时，speak() 开头调全量取消保持不变。点播自己用单独的 playbackSeq 互相取代，旧的点播循环会被新的点播顶掉，但不碰生成。②点对话播放先把音频上下文真正恢复再播：playQueueItems 播之前先 await ctx.resume()，等到 ctx.state 变成 running 再 start，播之前先确认能出声，不再 resume 没完成就 start 导致没声、要去点悬浮窗暂停/继续才出声；resume 后还是 suspended 时在状态区显示「浏览器拦住了音频，请再点一次对话」并把这次播放按失败处理，不假装播放完成。其余功能不变（v2.4.2 及更早全部保留）
 // v2.4.2: 不要等，生成一段马上第二，第二好了第三，第三好了第四 — 生成和播放彻底分开：speak() 先一口气把整条消息的段全部生成完、再播，不再边播边等、也不再边播边预生成后面 1~2 段。生成阶段按顺序一根链子往下走：第一段调完 Fish、拿到音频马上调第二段，第二段好了马上调第三段，第三段好了马上调第四段，以此类推，中间不等待播放、不等待用户点击、不停顿、也不提前并发下一段；每段生成好马上存进这条消息的记录（messageState.segments）里。全部生成完才进播放阶段：开了「生成完不自动播放」（或带 pregen 标记的预生成）就显示「已生成，点击对话播放」、点对话直接播存好的；没开就把存好的段按顺序一段一段接着播，播放阶段不再调 Fish 生成。某段失败只跳过那段、马上生成下一段，失败原因仍留在状态区。其余功能不变（v2.4.1/v2.4.0 及更早全部保留）
 // v2.4.1: 修「为什么要点对话才生成，不会自动、也不预先生成」 — 预生成不再被自动朗读开关卡住：只生成对话开着时收到角色消息照样预先生成（带 pregen 标记、生成完不自动播），打开只生成对话开关时立刻对最后一条角色消息预生成一次，点对话优先播存好的那段（详见 handleMessage / pregenerateLastDialogue）
 // v2.4.0: 加个只生成对话，生成完不自动播放，点击对话才播 — 设置里加开关「只生成对话」（默认关）：打开后收到角色消息只挑对话部分生成、正文不生成不读，引号里少于 5 个字归正文的规则仍然有效、那种短引号不算对话不生成；再加开关「生成完不自动播放」（打开「只生成对话」时自动打开、也可以单独关）：打开后生成完先把每段音频按顺序存进这条消息的记录里、不自动播，状态区和悬浮窗显示「已生成，点击对话播放」，消息旁喇叭图标变成可播放的 ▶ 状态；播的时候点聊天消息里引号中的对话文字本身：消息渲染后把引号里的对话段包成可点击的文字（不改原文显示、不改引号），点哪段对话文字就播哪段已经生成好的音频，那段还没生成完就等它生成完再播、还没生成就先生成那一段再播，正文文字点了没反应；喇叭图标和悬浮窗「▶ 播对话」按钮保留作兜底（整条按顺序播）；关掉「只生成对话」恢复原行为：正文对话都生成、自动播放。其余功能不变：按交替次数生成、引号里少于 5 个字归正文、多音声保存切换、常驻可收起悬浮窗、暂停/停止/手动生成/±10 秒、user 换人设名、自动识别情绪、去掉思维链、生成一开始就显示正在生成、Key 为空直接报错
@@ -55,6 +56,7 @@ let stopRequested = false;
 const spokenKeys = new Set();
 // ---- v1.2.0 状态反馈 ----
 let speakSeq = 0;
+let playbackSeq = 0; // v2.4.3: 播放专用序号，只用于点播之间互相取代，不碰生成序号 speakSeq
 let currentAbort = null;
 // ---- v1.6.0 预生成：在途合成请求的 AbortController 集合 + 预生成缓存（打断时统一取消/清空） ----
 let activeSynthControllers = new Set();
@@ -305,20 +307,20 @@ async function playMessageSegments(messageId){
   if(!rec || !Array.isArray(rec.segments) || !rec.segments.length) return false;
   const segs=rec.segments.filter(sg=>sg && sg.blob);
   if(!segs.length) return false;
-  cancelCurrent('点击播放已生成音频');
-  const mySeq=speakSeq; stopRequested=false; isPaused=false;
+  stopPlaybackOnly('点击播放已生成音频');
+  const mySeq=speakSeq; const myPlaybackSeq=playbackSeq; isPaused=false;
   currentMessageId=messageId; currentRawText=rec.rawText||currentRawText;
   const total=segs.length;
   try{
     for(let idx=0; idx<total; idx++){
-      if(stopRequested || mySeq!==speakSeq) break;
+      if(myPlaybackSeq!==playbackSeq || mySeq!==speakSeq) break;
       const sg=segs[idx];
       const playLabel= total>1 ? `播放中（${typeLabel(sg.type)} ${idx+1}/${total}）` : '播放中';
       updateStatus('playing',{preview:preview30(rec.text||''),messageId,label:playLabel,detail:playLabel});
       setStatus(playLabel);
       await playBlob(sg.blob, mySeq);
     }
-    if(!stopRequested && mySeq===speakSeq){
+    if(myPlaybackSeq===playbackSeq && mySeq===speakSeq){
       updateStatus('done',{preview:preview30(rec.text||''),messageId});
       setStatus('播放完成','ok');
     }
@@ -350,17 +352,17 @@ function markDialogueSpanPlaying(messageId, quoteText){
   } catch (_) {}
 }
 async function playSingleSegment(messageId, seg, quoteText){
-  cancelCurrent('点击对话文字播放');
-  const mySeq = speakSeq; stopRequested = false; isPaused = false;
+  stopPlaybackOnly('点击对话文字播放');
+  const mySeq = speakSeq; const myPlaybackSeq = playbackSeq; isPaused = false;
   currentMessageId = messageId;
   const rec = messageState.get(messageId) || {};
   const label = '播放中（对话）';
   updateStatus('playing', { preview: preview30(rec.text || seg.text || ''), messageId, label, detail: label });
   setStatus(label);
   markDialogueSpanPlaying(messageId, quoteText || seg.text);
-  try { await playBlob(seg.blob, mySeq); } catch (e) { if (mySeq === speakSeq) updateStatus('error', { error: (e && e.message) || String(e), messageId }); return; }
+  try { await playBlob(seg.blob, mySeq); } catch (e) { markDialogueSpanPlaying(messageId, null); if (mySeq === speakSeq && myPlaybackSeq === playbackSeq) updateStatus('error', { error: (e && e.message) || String(e), messageId }); return; }
   markDialogueSpanPlaying(messageId, null);
-  if (!stopRequested && mySeq === speakSeq) { updateStatus('done', { preview: preview30(rec.text || seg.text || ''), messageId }); setStatus('播放完成', 'ok'); }
+  if (myPlaybackSeq === playbackSeq && mySeq === speakSeq) { updateStatus('done', { preview: preview30(rec.text || seg.text || ''), messageId }); setStatus('播放完成', 'ok'); }
 }
 async function playDialogueQuote(messageId, quoteText){
   const q = String(quoteText || '').trim();
@@ -501,7 +503,7 @@ function updateStatus(status, opts={}){
   }
 }
 function cancelCurrent(reason){
-  speakSeq++; stopRequested=true; isPaused=false;
+  speakSeq++; playbackSeq++; playQueueToken++; stopRequested=true; isPaused=false;
   try{ if(currentAbort) currentAbort.abort(); }catch(_){}
   currentAbort=null;
   // v1.6.0: 同时取消后台正在预生成的请求、清掉预生成缓存，不再继续生成/播放旧的段
@@ -511,6 +513,20 @@ function cancelCurrent(reason){
   prefetchCache = new Map();
   stopAudio(false);
   console.log('[Fish Audio TTS] 已打断上一条（含取消预生成、清空缓存）', reason||'');
+}
+// v2.4.3: 只停当前正在播的音频，不打断后台生成。
+// 和全量取消的区别：不 abort 任何正在合成的请求、不动 speakSeq、不置
+// stopRequested、不清预生成缓存；只用 playbackSeq 让旧的点播循环自己退出，
+// 再结束当前播放队列、停掉旧的 HTML 音频元素。speak() 的生成循环看的是
+// speakSeq / stopRequested，这两个都没动，所以它会继续一段接一段生成。
+function stopPlaybackOnly(reason){
+  playbackSeq++; playQueueToken++;
+  try { finishQueue(); } catch(_){}
+  if (currentAudio) { try { currentAudio.pause(); } catch(_){} currentAudio = null; }
+  if (currentObjectUrl) { try { URL.revokeObjectURL(currentObjectUrl); } catch(_){} currentObjectUrl = null; }
+  isPaused = false; stopProgressTimer();
+  try { updateProgressDisplay(); } catch(_){}
+  console.log('[Fish Audio TTS] 只停止当前播放（不打断后台生成）', reason||'');
 }
 
 
@@ -616,6 +632,7 @@ let queueTotalDuration = 0;
 let queueResolve = null;
 let queueSeq = -1;
 let queueOnSliceStart = null;
+let playQueueToken = 0; // v2.4.3: 播放队列代次，等待 resume 期间被顶掉的旧队列不再回来抢播
 function getAudioCtx(){
   if (audioCtx) return audioCtx;
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -683,16 +700,36 @@ function finishQueue(){
   if (r) r();
 }
 // items: [{buffer, start, end, type, text}]，按数组顺序交替播放；返回播完/被停时 resolve 的 Promise
-function playQueueItems(items, seq, onSliceStart){
+async function playQueueItems(items, seq, onSliceStart){
+  const ctx = getAudioCtx();
+  if (!ctx || !items || !items.length) return;
+  const myQueueToken = ++playQueueToken;
+  stopCurrentSource();
+  let g = 0;
+  playQueue = items.map(it => { const d = Math.max(0, it.end - it.start); const o = { ...it, duration: d, globalStart: g }; g += d; return o; }).filter(it => it.duration > 0.03);
+  queueTotalDuration = g; queueSeq = seq; queueOnSliceStart = onSliceStart || null;
+  isPaused = false;
+  // v2.4.3: 播之前先把音频上下文真正恢复再播 — 等 resume 完成、状态变成
+  // running 才 start。旧写法只调一下 resume 不等它完成就马上 start，上下文
+  // 还在 suspended 时播了也没声、进度也不走，非要点悬浮窗暂停/继续再 resume
+  // 一次才出声。现在播之前先确认能出声。
+  if (ctx.state !== 'running') {
+    try { await ctx.resume(); } catch(_){}
+    for (let i = 0; i < 10 && ctx.state !== 'running' && myQueueToken === playQueueToken; i++) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+  }
+  if (myQueueToken !== playQueueToken) return; // 等待期间已被新的播放/停止顶掉，旧队列不再出声
+  if (ctx.state !== 'running') {
+    const blockedMsg = '浏览器拦住了音频，请再点一次对话';
+    try { finishQueue(); } catch(_){}
+    setStatus(blockedMsg, 'error');
+    updateStatus('error', { error: blockedMsg, messageId: currentMessageId });
+    toast('warning', blockedMsg);
+    throw new Error(blockedMsg);
+  }
   return new Promise((resolve) => {
-    const ctx = getAudioCtx();
-    if (!ctx || !items || !items.length){ resolve(); return; }
-    stopCurrentSource();
-    let g = 0;
-    playQueue = items.map(it => { const d = Math.max(0, it.end - it.start); const o = { ...it, duration: d, globalStart: g }; g += d; return o; }).filter(it => it.duration > 0.03);
-    queueTotalDuration = g; queueSeq = seq; queueResolve = resolve; queueOnSliceStart = onSliceStart || null;
-    isPaused = false;
-    if (ctx.state === 'suspended') ctx.resume().catch(()=>{});
+    queueResolve = resolve;
     startProgressTimer();
     if (!startQueueSlice(0, 0)){ finishQueue(); }
   });
@@ -1582,5 +1619,5 @@ jQuery(async () => {
   setTimeout(() => { try { const c = SillyTavern.getContext(); if (c && Array.isArray(c.chat)) c.chat.forEach((m, i) => { if (m && !m.is_user) wrapDialogueQuotes(i); }); } catch (_) {} }, 1200);
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v2.4.2');
+  console.log('[Fish Audio TTS] 已加载 v2.4.3');
 });
