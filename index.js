@@ -1,4 +1,6 @@
-// Fish Audio TTS - SillyTavern Extension v2.4.0
+// Fish Audio TTS - SillyTavern Extension v2.4.2
+// v2.4.2: 不要等，生成一段马上第二，第二好了第三，第三好了第四 — 生成和播放彻底分开：speak() 先一口气把整条消息的段全部生成完、再播，不再边播边等、也不再边播边预生成后面 1~2 段。生成阶段按顺序一根链子往下走：第一段调完 Fish、拿到音频马上调第二段，第二段好了马上调第三段，第三段好了马上调第四段，以此类推，中间不等待播放、不等待用户点击、不停顿、也不提前并发下一段；每段生成好马上存进这条消息的记录（messageState.segments）里。全部生成完才进播放阶段：开了「生成完不自动播放」（或带 pregen 标记的预生成）就显示「已生成，点击对话播放」、点对话直接播存好的；没开就把存好的段按顺序一段一段接着播，播放阶段不再调 Fish 生成。某段失败只跳过那段、马上生成下一段，失败原因仍留在状态区。其余功能不变（v2.4.1/v2.4.0 及更早全部保留）
+// v2.4.1: 修「为什么要点对话才生成，不会自动、也不预先生成」 — 预生成不再被自动朗读开关卡住：只生成对话开着时收到角色消息照样预先生成（带 pregen 标记、生成完不自动播），打开只生成对话开关时立刻对最后一条角色消息预生成一次，点对话优先播存好的那段（详见 handleMessage / pregenerateLastDialogue）
 // v2.4.0: 加个只生成对话，生成完不自动播放，点击对话才播 — 设置里加开关「只生成对话」（默认关）：打开后收到角色消息只挑对话部分生成、正文不生成不读，引号里少于 5 个字归正文的规则仍然有效、那种短引号不算对话不生成；再加开关「生成完不自动播放」（打开「只生成对话」时自动打开、也可以单独关）：打开后生成完先把每段音频按顺序存进这条消息的记录里、不自动播，状态区和悬浮窗显示「已生成，点击对话播放」，消息旁喇叭图标变成可播放的 ▶ 状态；播的时候点聊天消息里引号中的对话文字本身：消息渲染后把引号里的对话段包成可点击的文字（不改原文显示、不改引号），点哪段对话文字就播哪段已经生成好的音频，那段还没生成完就等它生成完再播、还没生成就先生成那一段再播，正文文字点了没反应；喇叭图标和悬浮窗「▶ 播对话」按钮保留作兜底（整条按顺序播）；关掉「只生成对话」恢复原行为：正文对话都生成、自动播放。其余功能不变：按交替次数生成、引号里少于 5 个字归正文、多音声保存切换、常驻可收起悬浮窗、暂停/停止/手动生成/±10 秒、user 换人设名、自动识别情绪、去掉思维链、生成一开始就显示正在生成、Key 为空直接报错
 // v2.3.1: 修「怎么不生成了、一直空闲、手动生成也是」 — speak() 一进门就立即 updateStatus('generating')，不再等第一段预生成完成、也不再只在缓存没命中时才改状态，生成全程都显示正在生成；没填 API Key 时不进预生成，直接在状态区和浮动条显示「生成失败：还没填 API Key」并弹提示（重新装插件后 Key 可能被清空，要重新去设置里粘贴）；清理后正文为空（只有思维链）显示「已跳过」、分段结果 0 段显示「分段失败：正文为空」，都不再静默返回留空闲；合成失败保留最后一段的失败原因（401/402/429/422/网络失败等）在状态区、浮动条显示「生成失败：原因」，不再回到空闲。手动生成一开始先弹「正在找最后一条角色消息…」。其余功能不变：按交替次数生成、引号里少于 5 个字归正文、多音声保存切换、常驻可收起悬浮窗、暂停/停止/手动生成/±10 秒、user 换人设名、自动识别情绪、去掉思维链
 // v2.3.0: 还是交替生成吧 — 取消 v2.2.0 的正文一次、对话一次、播时按时间戳切交替播，回到按交替次数生成：整条消息按正文/对话类型换段，正文变对话、对话变正文就换一段，每一段单独调一次 Fish（普通接口 POST /v1/tts）、用那一段自己的音声/速度合成，按原文顺序一段一段接着播；交替 2 次就 2 次、交替 5 次就 5 次；不再调带时间戳接口、不再按时间戳切音频；没设正文对话分开时整条只生成一次；取消 800 字切块不变，只有整段超过 Fish 10,000 字符上限才按上限兜底切；边播边预生成保留（第一段播时后台提前生成后面 1~2 段，并发最多 2 个）
@@ -1338,84 +1340,74 @@ async function speak(rawText, messageId = null, options = {}) {
       toast('error', '生成失败：' + segErr);
       return;
     }
-    // 边播边预生成：每段的合成 Promise 先放进 prefetchCache，后台先跑；
-    // 播放当前段时提前启动后面 1~2 段，并发最多 2 个。
-    const cache = prefetchCache;
-    const startPrefetch = (idx) => {
-      if (idx < 0 || idx >= total || cache.has(idx)) return;
-      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      if (controller) activeSynthControllers.add(controller);
-      const seg = segments[idx];
-      const p = synthesize(seg.text, controller ? controller.signal : undefined, resolveVoiceForType(seg.type))
-        .then(blob => ({ ok: true, blob }))
-        .catch(error => ({ ok: false, error }))
-        .finally(() => { if (controller) activeSynthControllers.delete(controller); });
-      cache.set(idx, p);
-    };
-    let synthDone = 0;
+    // v2.4.2：生成和播放分开 — 先一口气把整条的段全部生成完、再播。
+    // 生成阶段按顺序一根链子往下走：第一段调完 Fish、拿到音频马上调第二段，
+    // 第二段好了马上调第三段，第三段好了马上调第四段，以此类推；
+    // 中间不等待播放、不等待用户点击、不停顿，也不提前并发下一段；
+    // 每段生成好马上存进这条消息的记录里。播放阶段只播存好的段、不再生成。
+    const generatedSegments = [];
     const failed = [];
-    const generatedSegments = []; // v2.4.0：生成好的段按顺序存下来，点播时直接播存好的
-    startPrefetch(0);
-    if (total > 1) startPrefetch(1);
+    let synthDone = 0;
     for (let idx = 0; idx < total; idx++) {
       if (isStale()) break;
       const seg = segments[idx];
-      // v2.3.1：等每一段合成时都显示正在生成（不管这段是不是预生成缓存命中的），
-      // 等待期间状态不能停在空闲或上一段的播放中
-      {
-        const label = total > 1 ? `正在合成（${idx + 1}/${total}）…` : '正在生成语音…';
-        updateStatus('generating', { preview: preview30(text), messageId, label, detail: label });
-        setStatus(label);
-      }
-      const res = await cache.get(idx);
-      cache.delete(idx);
+      const genLabel = total > 1 ? `正在生成${onlyDlg ? '对话' : '语音'}（${idx + 1}/${total}）…` : '正在生成语音…';
+      updateStatus('generating', { preview: preview30(text), messageId, label: genLabel, detail: genLabel });
+      setStatus(genLabel);
+      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      if (controller) activeSynthControllers.add(controller);
+      let blob = null; let segError = null;
+      try {
+        blob = await synthesize(seg.text, controller ? controller.signal : undefined, resolveVoiceForType(seg.type));
+      } catch (e) { segError = e; }
+      finally { if (controller) activeSynthControllers.delete(controller); }
       if (isStale()) break;
-      if (!res || !res.ok) {
-        const e = (res && res.error) || new Error('合成失败');
+      if (segError || !blob) {
+        const e = segError || new Error('合成失败');
         if ((e && e.name === 'AbortError') || isStale()) break;
         failed.push({ idx, reason: (e && e.message) || String(e), type: seg.type });
-        // 这一段失败只跳过这一段，后面的段继续预生成、继续播
-        startPrefetch(idx + 1);
         continue;
       }
       synthDone++;
-      lastBlob = res.blob;
-      generatedSegments.push({ type: seg.type, text: seg.text, blob: res.blob });
-      if (messageId != null) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, blob: (idx === 0 ? res.blob : (r.blob || res.blob)), text, rawText, segments: [...generatedSegments] }); }
-      // 当前段开播前，先把后面 1~2 段的预生成启动起来（段间不用等）
-      startPrefetch(idx + 1);
-      startPrefetch(idx + 2);
-      if (deferPlayback) {
-        // v2.4.0：生成完不自动播放 — 只生成、存好，不播，等用户点对话/喇叭/播对话再播
-        const genLabel = total > 1 ? `正在生成${onlyDlg ? '对话' : '语音'}（${idx + 1}/${total}）…` : '正在生成语音…';
-        updateStatus('generating', { preview: preview30(text), messageId, label: genLabel, detail: genLabel });
-        setStatus(genLabel);
-        continue;
-      }
-      const playLabel = total > 1
-        ? `播放中（${typeLabel(seg.type)} ${idx + 1}/${total}）` + (synthDone < total ? ` · 已合成 ${synthDone}/${total}` : '')
-        : '播放中';
-      updateStatus('playing', { preview: preview30(text), messageId, label: playLabel, detail: playLabel });
-      setStatus(playLabel);
-      await playBlob(res.blob, mySeq);
+      lastBlob = blob;
+      generatedSegments.push({ idx, type: seg.type, text: seg.text, blob });
+      if (messageId != null) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, state: 'generating', blob: (generatedSegments.length === 1 ? blob : (r.blob || blob)), text, rawText, segments: [...generatedSegments] }); }
     }
+    // ---- 播放阶段：全部生成完才开始，后面不再调 Fish ----
     if (!isStale()){
-      if (failed.length){
-        // v2.3.1：有段失败就把最后一段的失败原因留在状态区/浮动条（生成失败：原因），
-        // 不管是全部失败还是只有一段失败，都不要回到空闲把原因冲掉
+      if (failed.length && !generatedSegments.length){
         const f = failed[failed.length - 1];
         const t = `第 ${f.idx + 1}/${total} 段（${typeLabel(f.type)}段）合成失败：${f.reason}`;
         if (messageId != null) { const rf = messageState.get(messageId) || {}; messageState.set(messageId, { ...rf, state: 'error', rawText, text }); }
         updateStatus('error', { error: t, preview: preview30(text), messageId }); setStatus(t, 'error');
         toast('error', '生成失败：' + t);
       } else if (deferPlayback) {
-        // v2.4.0：已生成好、先存着不播；喇叭图标变 ▶ 可播放状态
         const readyMsg = onlyDlg ? '已生成，点击对话播放' : '已生成，点击播放';
         if (messageId != null) { const rr = messageState.get(messageId) || {}; messageState.set(messageId, { ...rr, state: 'ready', rawText, text, segments: [...generatedSegments] }); }
         updateStatus('ready', { preview: preview30(text), messageId, label: readyMsg, detail: readyMsg });
         setStatus(readyMsg, 'ok');
         toast('success', readyMsg);
-      } else { updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
+        if (failed.length) { const f = failed[failed.length - 1]; console.warn('[Fish Audio TTS] 部分段合成失败（已生成段仍可点播）：第 ' + (f.idx + 1) + '/' + total + ' 段：' + f.reason); }
+      } else if (generatedSegments.length) {
+        for (const gseg of generatedSegments) {
+          if (isStale()) break;
+          const playLabel = total > 1
+            ? `播放中（${typeLabel(gseg.type)} ${gseg.idx + 1}/${total}）` + (synthDone < total ? ` · 已合成 ${synthDone}/${total}` : '')
+            : '播放中';
+          updateStatus('playing', { preview: preview30(text), messageId, label: playLabel, detail: playLabel });
+          setStatus(playLabel);
+          await playBlob(gseg.blob, mySeq);
+        }
+        if (!isStale()) {
+          if (failed.length){
+            const f = failed[failed.length - 1];
+            const t = `第 ${f.idx + 1}/${total} 段（${typeLabel(f.type)}段）合成失败：${f.reason}`;
+            if (messageId != null) { const rf = messageState.get(messageId) || {}; messageState.set(messageId, { ...rf, state: 'error', rawText, text }); }
+            updateStatus('error', { error: t, preview: preview30(text), messageId }); setStatus(t, 'error');
+            toast('error', '生成失败：' + t);
+          } else { updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
+        }
+      }
     } else if (mySeq === speakSeq && stopRequested) {
       updateStatus('idle', { preview: preview30(text), messageId: null });
     }
@@ -1590,5 +1582,5 @@ jQuery(async () => {
   setTimeout(() => { try { const c = SillyTavern.getContext(); if (c && Array.isArray(c.chat)) c.chat.forEach((m, i) => { if (m && !m.is_user) wrapDialogueQuotes(i); }); } catch (_) {} }, 1200);
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v2.4.0');
+  console.log('[Fish Audio TTS] 已加载 v2.4.2');
 });
