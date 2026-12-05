@@ -175,3 +175,16 @@
   border: 1px solid rgba(127,127,127,0.35); background: rgba(127,127,127,0.08);
 }
 .fish-tts-dual-title { font-weight: 700; margin-bottom: 6px; }
+
+/* 只生成对话 / 生成完不自动播放 v2.4.0 */
+.fish-tts-badge-ready { color: #7be495; border-color: rgba(123,228,149,0.55); background: rgba(123,228,149,0.12); }
+.fish-tts-badge-nodialogue { color: #b8b8b8; border-color: rgba(160,160,160,0.55); background: rgba(160,160,160,0.12); }
+.fish-tts-msg-btn[data-state="ready"] { color: #2fbf71; border-color: rgba(47,191,113,0.6); background: rgba(47,191,113,0.12); }
+.fish-tts-msg-btn[data-state="nodialogue"] { color: #999; }
+#fish-tts-float[data-status="ready"] .fish-tts-pill-dot { background: #7be495; }
+#fish-tts-float[data-status="nodialogue"] .fish-tts-pill-dot { background: #b8b8b8; }
+
+/* v2.4.0 点击对话文字播放：只给对话文字加可点提示，不改原文显示 */
+.fish-tts-dialogue-click { cursor: pointer; border-bottom: 1px dotted rgba(47,191,113,0.75); border-radius: 3px; }
+.fish-tts-dialogue-click:hover { background: rgba(47,191,113,0.16); }
+.fish-tts-dialogue-click.fish-tts-dialogue-playing { background: rgba(47,191,113,0.28); }

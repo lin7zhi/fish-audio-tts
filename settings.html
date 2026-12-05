@@ -81,6 +81,21 @@
         <small>不用填，插件按字数自动判断。这里只是可选补充：万一有个 5 个字以上的词你想让它也按正文读，再填到这里，不填完全能用。</small>
       </div>
 
+      <div class="fish-tts-dual-panel fish-tts-dialogue-only-panel">
+        <div class="fish-tts-dual-title">只生成对话（v2.4.0）</div>
+        <small>打开「只生成对话」后，收到角色消息时只挑出对话部分生成，正文不生成、不读。对话还是按引号判断：引号里的内容 5 个字及以上才算对话；引号里少于 5 个字归正文的规则仍然有效，那种短引号（例如只有 2 个字的“滋咕”）不算对话、不会生成。整条消息一句对话都没有时不会生成，状态区会显示「已跳过：没有对话可生成」。</small>
+        <label class="checkbox_label" style="margin-top:10px;">
+          <input id="fish_tts_only_dialogue" type="checkbox" />
+          <span>只生成对话（正文不生成、不读）</span>
+        </label>
+        <small>默认关。关了就恢复原来的行为：正文和对话都生成、自动播放。</small>
+        <label class="checkbox_label" style="margin-top:10px;">
+          <input id="fish_tts_no_autoplay" type="checkbox" />
+          <span>生成完不自动播放（生成好先存着，点对话才播）</span>
+        </label>
+        <small>默认关；打开「只生成对话」时会自动打开，也可以单独关掉（关掉后对话生成完就直接播）。打开时：生成完先存起来不自动播，状态区和悬浮窗显示「已生成，点击对话播放」，消息旁的喇叭图标变成 ▶ 可播放状态。想听时直接点聊天消息里引号中的对话文字本身：对话文字会带一条虚线下划线表示可点，点哪段对话文字就播哪段已经生成好的音频；那段还没生成完就点，会等它生成完再播，还没生成就先生成那一段再播；正文文字点了没反应，原文和引号都不会被改动。喇叭图标和悬浮窗「▶ 播对话」按钮是兜底，点它们是整条按顺序播。这个开关也可以单独打开（不打开「只生成对话」）：那时正文对话都生成、但生成完同样先存着不播，点喇叭才播。</small>
+      </div>
+
       <div class="fish-tts-row">
         <div>
           <label for="fish_tts_format">格式</label>
@@ -131,6 +146,7 @@
           <button id="fish_tts_pause_btn" class="menu_button" type="button">暂停 / 继续</button>
           <button id="fish_tts_stop_gen_btn" class="menu_button" type="button">停止生成</button>
           <button id="fish_tts_manual_btn" class="menu_button" type="button">手动生成</button>
+          <button id="fish_tts_play_dialogue_btn" class="menu_button" type="button">▶ 播对话</button>
           <button id="fish_tts_back10_btn" class="menu_button" type="button">后退 10 秒</button>
           <button id="fish_tts_fwd10_btn" class="menu_button" type="button">快进 10 秒</button>
         </div>
@@ -138,7 +154,7 @@
           <span class="fish-tts-status-label">播放进度</span>
           <span id="fish_tts_progress" class="fish-tts-status-value">0:00 / 0:00</span>
         </div>
-        <small>暂停：暂停当前音频，再点一次继续播放。停止生成：取消正在生成的请求并停掉播放，状态回到空闲。手动生成：立刻合成最后一条角色消息，不用等自动触发。后退 / 快进：当前音频时间 ∓ / ± 10 秒，超出开头或结尾会自动停在 0 或结尾。右下角悬浮窗里也有同一套按钮。</small>
+        <small>暂停：暂停当前音频，再点一次继续播放。停止生成：取消正在生成的请求并停掉播放，状态回到空闲。手动生成：立刻合成最后一条角色消息，不用等自动触发。▶ 播对话：播当前这条已经生成好的对话（配合「只生成对话 / 生成完不自动播放」用；还没生成就先生成再播）。后退 / 快进：当前音频时间 ∓ / ± 10 秒，超出开头或结尾会自动停在 0 或结尾。右下角悬浮窗里也有同一套按钮。</small>
       </div>
 
       <div class="fish-tts-status-panel" id="fish_tts_status_panel" aria-live="polite">
@@ -160,7 +176,7 @@
           <span class="fish-tts-status-label">失败原因</span>
           <span id="fish_tts_last_error" class="fish-tts-status-value fish-tts-error-text"></span>
         </div>
-        <small>状态也会同步弹 toastr 提示、显示在聊天右下角浮动条和消息旁的喇叭图标上。悬浮窗 v1.5.0 起常驻显示（空闲时也在，会显示当前音声名），点悬浮窗右上角的「−」可以收起成一个小圆 pill，再点 pill 就展开；收起 / 展开状态和位置都会记住。v2.3.0 起按交替次数逐段生成：每一段单独调一次 Fish 合成、按原文顺序一段一段接着播，边播边预生成下一段，段间不用等。暂停暂停当前段，快进 / 后退 10 秒在当前段内跳。状态会显示播到哪一类、第几段，例如「播放中（对话 2/3）」。v2.3.1 起生成一开始就显示「正在生成语音…」，不会再一直停在空闲；没填 API Key、分段为空或某段合成失败，都会在状态区和浮动条留下具体原因（例如「生成失败：还没填 API Key」），不会静默回到空闲。打开浏览器控制台搜 [Fish Audio TTS] 也能看到每次状态变化。</small>
+        <small>状态也会同步弹 toastr 提示、显示在聊天右下角浮动条和消息旁的喇叭图标上。悬浮窗 v1.5.0 起常驻显示（空闲时也在，会显示当前音声名），点悬浮窗右上角的「−」可以收起成一个小圆 pill，再点 pill 就展开；收起 / 展开状态和位置都会记住。v2.3.0 起按交替次数逐段生成：每一段单独调一次 Fish 合成、按原文顺序一段一段接着播，边播边预生成下一段，段间不用等。暂停暂停当前段，快进 / 后退 10 秒在当前段内跳。状态会显示播到哪一类、第几段，例如「播放中（对话 2/3）」。v2.3.1 起生成一开始就显示「正在生成语音…」，不会再一直停在空闲；没填 API Key、分段为空或某段合成失败，都会在状态区和浮动条留下具体原因（例如「生成失败：还没填 API Key」），不会静默回到空闲。v2.4.0 起多了「只生成对话」和「生成完不自动播放」：只生成对话打开时只生成对话段、正文不生成；生成完不自动播放打开时，生成完状态显示「已生成，点击对话播放」，点消息旁变成 ▶ 的喇叭图标、或点悬浮窗 / 播放控制里的「▶ 播对话」才播存好的对话，多段按顺序播。打开浏览器控制台搜 [Fish Audio TTS] 也能看到每次状态变化。</small>
       </div>
     </div>
   </div>

@@ -1,4 +1,5 @@
-// Fish Audio TTS - SillyTavern Extension v2.3.1
+// Fish Audio TTS - SillyTavern Extension v2.4.0
+// v2.4.0: 加个只生成对话，生成完不自动播放，点击对话才播 — 设置里加开关「只生成对话」（默认关）：打开后收到角色消息只挑对话部分生成、正文不生成不读，引号里少于 5 个字归正文的规则仍然有效、那种短引号不算对话不生成；再加开关「生成完不自动播放」（打开「只生成对话」时自动打开、也可以单独关）：打开后生成完先把每段音频按顺序存进这条消息的记录里、不自动播，状态区和悬浮窗显示「已生成，点击对话播放」，消息旁喇叭图标变成可播放的 ▶ 状态；播的时候点聊天消息里引号中的对话文字本身：消息渲染后把引号里的对话段包成可点击的文字（不改原文显示、不改引号），点哪段对话文字就播哪段已经生成好的音频，那段还没生成完就等它生成完再播、还没生成就先生成那一段再播，正文文字点了没反应；喇叭图标和悬浮窗「▶ 播对话」按钮保留作兜底（整条按顺序播）；关掉「只生成对话」恢复原行为：正文对话都生成、自动播放。其余功能不变：按交替次数生成、引号里少于 5 个字归正文、多音声保存切换、常驻可收起悬浮窗、暂停/停止/手动生成/±10 秒、user 换人设名、自动识别情绪、去掉思维链、生成一开始就显示正在生成、Key 为空直接报错
 // v2.3.1: 修「怎么不生成了、一直空闲、手动生成也是」 — speak() 一进门就立即 updateStatus('generating')，不再等第一段预生成完成、也不再只在缓存没命中时才改状态，生成全程都显示正在生成；没填 API Key 时不进预生成，直接在状态区和浮动条显示「生成失败：还没填 API Key」并弹提示（重新装插件后 Key 可能被清空，要重新去设置里粘贴）；清理后正文为空（只有思维链）显示「已跳过」、分段结果 0 段显示「分段失败：正文为空」，都不再静默返回留空闲；合成失败保留最后一段的失败原因（401/402/429/422/网络失败等）在状态区、浮动条显示「生成失败：原因」，不再回到空闲。手动生成一开始先弹「正在找最后一条角色消息…」。其余功能不变：按交替次数生成、引号里少于 5 个字归正文、多音声保存切换、常驻可收起悬浮窗、暂停/停止/手动生成/±10 秒、user 换人设名、自动识别情绪、去掉思维链
 // v2.3.0: 还是交替生成吧 — 取消 v2.2.0 的正文一次、对话一次、播时按时间戳切交替播，回到按交替次数生成：整条消息按正文/对话类型换段，正文变对话、对话变正文就换一段，每一段单独调一次 Fish（普通接口 POST /v1/tts）、用那一段自己的音声/速度合成，按原文顺序一段一段接着播；交替 2 次就 2 次、交替 5 次就 5 次；不再调带时间戳接口、不再按时间戳切音频；没设正文对话分开时整条只生成一次；取消 800 字切块不变，只有整段超过 Fish 10,000 字符上限才按上限兜底切；边播边预生成保留（第一段播时后台提前生成后面 1~2 段，并发最多 2 个）
 // v2.2.0: （已被 v2.3.0 取消）正文一次、对话一次、播时按时间戳切交替播
@@ -39,6 +40,8 @@ const defaultSettings = {
   dialogueSpeed: 1.0,
   onomatopoeiaAsNarration: true,
   customOnomatopoeia: '',
+  onlyDialogue: false,
+  noAutoplay: false,
 };
 
 let currentAudio = null;
@@ -57,7 +60,7 @@ let prefetchCache = new Map();
 let currentMessageId = null;
 let currentRawText = '';
 let floatHideTimer = null;
-const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', paused: '已暂停', error: '生成失败', done: '已完成', skipped: '已跳过：只有思维链，无正文可读' };
+const STATUS_LABELS = { idle: '空闲', generating: '正在生成语音…', playing: '播放中', paused: '已暂停', error: '生成失败', done: '已完成', skipped: '已跳过：只有思维链，无正文可读', ready: '已生成，点击对话播放', nodialogue: '已跳过：没有对话可生成' };
 let isPaused = false;
 let progressTimer = null;
 let currentStatus = { status: 'idle', label: '空闲', preview: '', time: '', error: '', messageId: null, detail: '' };
@@ -207,6 +210,7 @@ function ensureFloatBar(){
     +'<button type="button" class="fish-tts-float-btn" data-act="fwd10" title="快进 10 秒">10⏩</button>'
     +'<button type="button" class="fish-tts-float-btn" data-act="stopgen" title="停止生成">⏹ 停止</button>'
     +'<button type="button" class="fish-tts-float-btn" data-act="manual" title="手动生成最后一条角色消息">▶ 生成</button>'
+    +'<button type="button" class="fish-tts-float-btn" data-act="playdialogue" title="播放当前这条已生成好的对话">▶ 播对话</button>'
     +'</span>'
     +'<button type="button" class="fish-tts-float-collapse" title="收起悬浮窗">−</button>';
   el.querySelector('.fish-tts-float-collapse').addEventListener('click',(ev)=>{ ev.stopPropagation(); setFloatCollapsed(true, el); renderFloatBar(); });
@@ -215,6 +219,7 @@ function ensureFloatBar(){
       if(act==='pause') pauseResume();
       else if(act==='stopgen') stopGeneration();
       else if(act==='manual') manualGenerate();
+      else if(act==='playdialogue') playDialogue();
       else if(act==='back10') seekBy(-10);
       else if(act==='fwd10') seekBy(10);
     });
@@ -242,6 +247,8 @@ function renderFloatBar(){
   else if(currentStatus.status==='playing'){ el.classList.add('fish-tts-float-show','fish-tts-float-playing'); icon.innerHTML='🔊'; txt.textContent=currentStatus.detail||'播放中'; }
   else if(currentStatus.status==='paused'){ el.classList.add('fish-tts-float-show','fish-tts-float-paused'); icon.innerHTML='⏸'; txt.textContent='已暂停'; }
   else if(currentStatus.status==='error'){ el.classList.add('fish-tts-float-show','fish-tts-float-error'); icon.innerHTML='⚠'; txt.textContent='生成失败：'+(currentStatus.error||'未知错误'); }
+  else if(currentStatus.status==='ready'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='▶'; txt.textContent=currentStatus.detail||'已生成，点击对话播放'; }
+  else if(currentStatus.status==='nodialogue'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='⊘'; txt.textContent='没有对话可生成，正文已跳过'; }
   else if(currentStatus.status==='done'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='✓'; txt.textContent='已完成'; }
   else if(currentStatus.status==='skipped'){ el.classList.add('fish-tts-float-show'); icon.innerHTML='⊘'; txt.textContent='已跳过：只有思维链，无正文可读'; }
   else { el.classList.add('fish-tts-float-show'); icon.innerHTML='🔊'; txt.textContent='空闲'; }
@@ -271,19 +278,192 @@ function setMsgIconState(messageId, state){
   else if(state==='playing') btn.innerHTML='🔊';
   else if(state==='error') btn.innerHTML='!';
   else if(state==='skipped') btn.innerHTML='⊘';
+  else if(state==='ready') btn.innerHTML='▶';
+  else if(state==='nodialogue') btn.innerHTML='⊘';
   else btn.innerHTML='🔊';
-  btn.title= state==='error' ? '生成失败，点击重试' : state==='generating' ? '正在生成语音，点击停止' : state==='skipped' ? '已跳过：只有思维链，无正文可读' : '点击重播';
+  btn.title= state==='error' ? '生成失败，点击重试' : state==='generating' ? '正在生成语音，点击停止' : state==='ready' ? '对话已生成，点击播放对话' : state==='nodialogue' ? '没有对话可生成（只生成对话已打开）' : state==='skipped' ? '已跳过：只有思维链，无正文可读' : '点击重播';
 }
 async function onMsgIconClick(messageId){
   const rec=messageState.get(messageId);
   const st=rec?rec.state:'';
   if(st==='generating'||st==='playing'){ cancelCurrent('用户点击消息图标停止'); return; }
+  // v2.4.0：已经生成好的段（只生成对话时存的是对话段）点一下就按顺序播，不重新生成
+  if(rec && Array.isArray(rec.segments) && rec.segments.length && st!=='error'){ await playMessageSegments(messageId); return; }
   if(rec && rec.blob && st!=='error'){ try{ stopRequested=false; await playBlob(rec.blob, speakSeq); }catch(e){ updateStatus('error',{error:e.message||String(e),messageId}); } return; }
+  // 还没生成：先生成、生成完直接播（点击本身就是要听，不受「生成完不自动播放」限制）
   const raw= (rec&&rec.rawText) || '';
-  if(raw) speak(raw, messageId);
+  if(raw) speak(raw, messageId, { forcePlay: true });
   else {
-    try{ const ctx=SillyTavern.getContext(); const m=ctx.chat && ctx.chat[messageId]; if(m&&m.mes) speak(m.mes, messageId); }catch(_){}
+    try{ const ctx=SillyTavern.getContext(); const m=ctx.chat && ctx.chat[messageId]; if(m&&m.mes) speak(m.mes, messageId, { forcePlay: true }); }catch(_){}
   }
+}
+// v2.4.0：把一条消息存好的段按顺序一段一段播（对话有多段交替时依次播）
+async function playMessageSegments(messageId){
+  const rec=messageState.get(messageId);
+  if(!rec || !Array.isArray(rec.segments) || !rec.segments.length) return false;
+  const segs=rec.segments.filter(sg=>sg && sg.blob);
+  if(!segs.length) return false;
+  cancelCurrent('点击播放已生成音频');
+  const mySeq=speakSeq; stopRequested=false; isPaused=false;
+  currentMessageId=messageId; currentRawText=rec.rawText||currentRawText;
+  const total=segs.length;
+  try{
+    for(let idx=0; idx<total; idx++){
+      if(stopRequested || mySeq!==speakSeq) break;
+      const sg=segs[idx];
+      const playLabel= total>1 ? `播放中（${typeLabel(sg.type)} ${idx+1}/${total}）` : '播放中';
+      updateStatus('playing',{preview:preview30(rec.text||''),messageId,label:playLabel,detail:playLabel});
+      setStatus(playLabel);
+      await playBlob(sg.blob, mySeq);
+    }
+    if(!stopRequested && mySeq===speakSeq){
+      updateStatus('done',{preview:preview30(rec.text||''),messageId});
+      setStatus('播放完成','ok');
+    }
+    return true;
+  }catch(e){
+    if(mySeq===speakSeq) updateStatus('error',{error:(e&&e.message)||String(e),messageId});
+    return false;
+  }
+}
+// ---- v2.4.0 点击对话文字播放：点哪段对话文字，播哪段 ----
+// 做法：消息渲染后，把 .mes_text 里引号中的对话段包一层可点击 span
+// （只包一层，不改原文显示、不改引号，样式只有一条虚线下划线提示可点）；
+// 引号里少于 5 个字的按既有规则不算对话、不包；正文文字不包、点了没反应。
+function findStoredDialogueSegment(messageId, quoteText){
+  const rec = messageState.get(messageId);
+  if (!rec || !Array.isArray(rec.segments)) return null;
+  const nq = onomatopoeiaCore(quoteText);
+  if (!nq) return null;
+  return rec.segments.find(sg => { const ns = onomatopoeiaCore((sg && sg.text) || ''); return !!ns && (ns === nq || ns.includes(nq) || nq.includes(ns)); }) || null;
+}
+function markDialogueSpanPlaying(messageId, quoteText){
+  try {
+    const mes = findMessageEl(messageId); if (!mes) return;
+    mes.querySelectorAll('.fish-tts-dialogue-click').forEach(sp => {
+      let q = '';
+      try { q = decodeURIComponent(sp.dataset.quoteEnc || ''); } catch (_) {}
+      sp.classList.toggle('fish-tts-dialogue-playing', !!quoteText && q === String(quoteText));
+    });
+  } catch (_) {}
+}
+async function playSingleSegment(messageId, seg, quoteText){
+  cancelCurrent('点击对话文字播放');
+  const mySeq = speakSeq; stopRequested = false; isPaused = false;
+  currentMessageId = messageId;
+  const rec = messageState.get(messageId) || {};
+  const label = '播放中（对话）';
+  updateStatus('playing', { preview: preview30(rec.text || seg.text || ''), messageId, label, detail: label });
+  setStatus(label);
+  markDialogueSpanPlaying(messageId, quoteText || seg.text);
+  try { await playBlob(seg.blob, mySeq); } catch (e) { if (mySeq === speakSeq) updateStatus('error', { error: (e && e.message) || String(e), messageId }); return; }
+  markDialogueSpanPlaying(messageId, null);
+  if (!stopRequested && mySeq === speakSeq) { updateStatus('done', { preview: preview30(rec.text || seg.text || ''), messageId }); setStatus('播放完成', 'ok'); }
+}
+async function playDialogueQuote(messageId, quoteText){
+  const q = String(quoteText || '').trim();
+  if (!q) return;
+  // 1) 这段已经生成好：直接播这一段
+  let seg = findStoredDialogueSegment(messageId, q);
+  if (seg) { await playSingleSegment(messageId, seg, q); return; }
+  // 2) 整条正在生成中：等它生成完，再播这一段（不另起请求、不打断）
+  const rec0 = messageState.get(messageId);
+  if (rec0 && rec0.state === 'generating') {
+    toast('info', '这段对话还在生成，生成完就播');
+    for (let i = 0; i < 200; i++) {
+      await new Promise(r => setTimeout(r, 300));
+      const r = messageState.get(messageId);
+      if (!r) break;
+      seg = findStoredDialogueSegment(messageId, q);
+      if (seg && r.state !== 'generating') { await playSingleSegment(messageId, seg, q); return; }
+      if (r.state === 'error') { toast('error', '生成失败：' + (currentStatus.error || '请看状态区')); return; }
+      if (r.state !== 'generating' && !seg) break;
+    }
+    seg = findStoredDialogueSegment(messageId, q);
+    if (seg) { await playSingleSegment(messageId, seg, q); return; }
+  }
+  // 3) 还没生成：只生成这一段对话，生成完再播（点击就是要听，不受不自动播放限制）
+  let apiKeyNow = '';
+  try { apiKeyNow = String(getSettings().apiKey || '').trim(); } catch (_) {}
+  if (!apiKeyNow) {
+    const reason = '还没填 API Key：请到扩展设置里粘贴 Fish Audio 的 API Key。重新装插件后 Key 可能被清空，要重新去设置里粘贴。';
+    updateStatus('error', { error: reason, preview: preview30(q), messageId });
+    toast('error', '生成失败：' + reason);
+    return;
+  }
+  updateStatus('generating', { preview: preview30(q), messageId, label: '正在生成这段对话…', detail: '正在生成这段对话…' });
+  try {
+    const blob = await synthesize(q, undefined, resolveVoiceForType('dialogue'));
+    const rec = messageState.get(messageId) || {};
+    const segs = Array.isArray(rec.segments) ? [...rec.segments] : [];
+    const newSeg = { type: 'dialogue', text: q, blob };
+    const dup = segs.findIndex(sg => onomatopoeiaCore((sg && sg.text) || '') === onomatopoeiaCore(q));
+    if (dup >= 0) segs[dup] = newSeg; else segs.push(newSeg);
+    messageState.set(messageId, { ...rec, state: 'ready', segments: segs, blob: rec.blob || blob, rawText: rec.rawText || '', text: rec.text || q });
+    await playSingleSegment(messageId, newSeg, q);
+  } catch (e) {
+    const reason = (e && e.message) || String(e);
+    updateStatus('error', { error: reason, preview: preview30(q), messageId });
+    toast('error', '生成失败：' + reason);
+  }
+}
+function wrapDialogueQuotes(messageId, retry = 0){
+  try {
+    if (messageId == null) return;
+    try { const ctx0 = SillyTavern.getContext(); const m0 = ctx0 && ctx0.chat && ctx0.chat[messageId]; if (m0 && m0.is_user) return; } catch (_) {}
+    const mes = findMessageEl(messageId);
+    if (!mes) { if (retry < 5) setTimeout(() => wrapDialogueQuotes(messageId, retry + 1), 300 * (retry + 1)); return; }
+    const host = mes.querySelector('.mes_text') || mes.querySelector('.mes_block') || mes;
+    if (!host || (host.querySelector && host.querySelector('.fish-tts-dialogue-click'))) return;
+    const walker = document.createTreeWalker(host, (window.NodeFilter ? window.NodeFilter.SHOW_TEXT : 4));
+    const nodes = []; let nd; while ((nd = walker.nextNode())) nodes.push(nd);
+    const re = /(“[^”\n]*”|「[^」\n]*」|『[^』\n]*』)/g;
+    for (const node of nodes) {
+      const parent = node.parentNode; if (!parent) continue;
+      if (parent.closest && parent.closest('code,pre,a,.fish-tts-dialogue-click,.fish-tts-msg-btn')) continue;
+      const text = node.nodeValue || '';
+      if (!/[“「『]/.test(text)) continue;
+      re.lastIndex = 0;
+      let match; let last = 0; let frag = null;
+      while ((match = re.exec(text)) !== null) {
+        const inner = match[0].slice(1, -1);
+        if (!isDialogueQuote(inner)) continue;
+        if (!frag) frag = document.createDocumentFragment();
+        if (match.index > last) frag.appendChild(document.createTextNode(text.slice(last, match.index)));
+        const sp = document.createElement('span');
+        sp.className = 'fish-tts-dialogue-click';
+        sp.textContent = match[0];
+        sp.title = '点击播放这段对话';
+        sp.dataset.mesid = String(messageId);
+        try { sp.dataset.quoteEnc = encodeURIComponent(inner); } catch (_) {}
+        sp.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); playDialogueQuote(messageId, inner); });
+        frag.appendChild(sp);
+        last = match.index + match[0].length;
+      }
+      if (frag) {
+        if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+        parent.replaceChild(frag, node);
+      }
+    }
+  } catch (e) { console.warn('[Fish Audio TTS] 对话文字可点击处理失败', e); }
+}
+// v2.4.0：悬浮窗 / 设置面板的「▶ 播对话」：播当前这条已生成好的对话；
+// 还没有任何已生成的，就拿最后一条角色消息先生成、生成完再播。
+async function playDialogue(){
+  let target=null;
+  if(currentMessageId!=null){ const r=messageState.get(currentMessageId); if(r && Array.isArray(r.segments) && r.segments.length) target=currentMessageId; }
+  if(target==null){ for(const [k,v] of messageState){ if(v && Array.isArray(v.segments) && v.segments.length) target=k; } }
+  if(target!=null){ await playMessageSegments(target); return; }
+  toast('info','还没有已生成的对话，正在生成…');
+  try{
+    const ctx=SillyTavern.getContext(); const chat=ctx&&ctx.chat;
+    if(!chat||!chat.length){ toast('warning','还没有聊天消息可生成'); return; }
+    for(let i=chat.length-1;i>=0;i--){
+      const m=chat[i];
+      if(m && m.mes && !m.is_user && !m.is_system){ speak(m.mes, i, { forcePlay: true }); return; }
+    }
+    toast('warning','没有找到角色消息');
+  }catch(e){ toast('error','播对话失败：'+((e&&e.message)||String(e))); }
 }
 function updateStatus(status, opts={}){
   const label= opts.label || STATUS_LABELS[status]||status;
@@ -297,9 +477,9 @@ function updateStatus(status, opts={}){
   // 设置面板
   try{
     const badge=document.querySelector('#fish_tts_state_badge');
-    if(badge){ badge.textContent=(STATUS_LABELS[status]||label); badge.className='fish-tts-badge fish-tts-badge-'+status; }
+    if(badge){ badge.textContent=label; badge.className='fish-tts-badge fish-tts-badge-'+status; }
     const stEl=document.querySelector('#fish_tts_status');
-    if(stEl){ stEl.textContent= status==='error'? ('生成失败：'+currentStatus.error) : label; stEl.className='fish-tts-status '+(status==='error'?'error':status==='done'?'ok':''); }
+    if(stEl){ stEl.textContent= status==='error'? ('生成失败：'+currentStatus.error) : label; stEl.className='fish-tts-status '+(status==='error'?'error':(status==='done'||status==='ready')?'ok':''); }
     const lt=document.querySelector('#fish_tts_last_text'); if(lt) lt.textContent= preview||'—';
     const tm=document.querySelector('#fish_tts_last_time'); if(tm) tm.textContent=time;
     const erRow=document.querySelector('#fish_tts_last_error_row'); const er=document.querySelector('#fish_tts_last_error');
@@ -312,6 +492,8 @@ function updateStatus(status, opts={}){
     else if(status==='paused') setMsgIconState(opts.messageId,'playing');
     else if(status==='error') setMsgIconState(opts.messageId,'error');
     else if(status==='done') setMsgIconState(opts.messageId,'done');
+    else if(status==='ready') setMsgIconState(opts.messageId,'ready');
+    else if(status==='nodialogue') setMsgIconState(opts.messageId,'nodialogue');
     else if(status==='skipped') setMsgIconState(opts.messageId,'skipped');
   }
 }
@@ -980,6 +1162,21 @@ function splitTextTyped(text){
   }
   return out.filter(c => c.text && c.text.trim());
 }
+// v2.4.0：只生成对话用的分段 — 不管正文/对话分开开关、也不管两组音声是否一样，
+// 都先按引号把对话挑出来：引号里少于 5 个字先改判正文（不算对话、不生成），
+// 连续对话合并成一段，超过 10,000 字符才兜底切。正文段全部丢掉、不生成不读。
+function splitDialogueOnly(text){
+  const whole = String(text || '');
+  if (!whole.trim()) return [];
+  const parts = reclassifyOnomatopoeia(splitByDialogue(whole));
+  const groups = mergeConsecutiveSameType(parts).filter(g => g.type === 'dialogue');
+  const out = [];
+  for (const group of groups) {
+    if (group.text.length <= MAX_API_CHARS) out.push({ text: group.text, type: 'dialogue' });
+    else for (const chunk of splitText(group.text, MAX_API_CHARS)) out.push({ text: chunk, type: 'dialogue' });
+  }
+  return out.filter(c => c.text && c.text.trim());
+}
 function typeLabel(type){ return type === 'dialogue' ? '对话' : '正文'; }
 function parseSpeed(v){
   const n = Number(v);
@@ -1078,7 +1275,7 @@ function stopAudio(clearQueue = true) {
   try { updateProgressDisplay(); } catch (_) {}
   if (currentObjectUrl) { URL.revokeObjectURL(currentObjectUrl); currentObjectUrl = null; }
 }
-async function speak(rawText, messageId = null) {
+async function speak(rawText, messageId = null, options = {}) {
   // v2.3.1：一进 speak() 就立刻显示正在生成，不要等第一段预生成完成才改状态。
   // 旧做法第一段先 startPrefetch 再进循环，循环里只有缓存没命中才改状态，
   // 预生成那段时间状态一直停在空闲，看着像没生成。
@@ -1114,10 +1311,23 @@ async function speak(rawText, messageId = null) {
     if (!apiKeyNow) {
       throw new Error('还没填 API Key：请到扩展设置里粘贴 Fish Audio 的 API Key。重新装插件后 Key 可能被清空，要重新去设置里粘贴。');
     }
+    // v2.4.0：只生成对话 / 生成完不自动播放
+    let onlyDlg = false; let deferPlayback = false;
+    try { const st240 = getSettings(); onlyDlg = !!st240.onlyDialogue; deferPlayback = !!st240.noAutoplay && !(options && options.forcePlay); } catch (_) {}
     // v2.3.0：按交替次数分段 — 没设分开时只有一段；设了分开时正文/对话
     // 类型变了才换一段；不按字数切块，超过 10,000 字符才兜底切。
-    const segments = splitTextTyped(text);
+    // v2.4.0：开了「只生成对话」就换成只挑对话的分段，正文不生成不读。
+    const segments = onlyDlg ? splitDialogueOnly(text) : splitTextTyped(text);
     const total = segments.length;
+    if (onlyDlg && !total) {
+      const ndMsg = '已跳过：这条没有对话（只生成对话已打开，正文不读）';
+      if (messageId != null) { const rn = messageState.get(messageId) || {}; messageState.set(messageId, { ...rn, state: 'nodialogue', rawText, text, segments: [] }); }
+      updateStatus('nodialogue', { preview: preview30(text), messageId, label: ndMsg, detail: ndMsg });
+      setStatus(ndMsg);
+      console.log('[Fish Audio TTS] ' + ndMsg);
+      isPlayingQueue = false;
+      return;
+    }
     if (!total) {
       // v2.3.1：0 段不再静默 return（旧写法状态会停在空闲/上一条），明确报分段失败
       const segErr = '分段失败：正文为空';
@@ -1143,6 +1353,7 @@ async function speak(rawText, messageId = null) {
     };
     let synthDone = 0;
     const failed = [];
+    const generatedSegments = []; // v2.4.0：生成好的段按顺序存下来，点播时直接播存好的
     startPrefetch(0);
     if (total > 1) startPrefetch(1);
     for (let idx = 0; idx < total; idx++) {
@@ -1168,10 +1379,18 @@ async function speak(rawText, messageId = null) {
       }
       synthDone++;
       lastBlob = res.blob;
-      if (messageId != null && idx === 0) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, blob: res.blob, text, rawText }); }
+      generatedSegments.push({ type: seg.type, text: seg.text, blob: res.blob });
+      if (messageId != null) { const r = messageState.get(messageId) || {}; messageState.set(messageId, { ...r, blob: (idx === 0 ? res.blob : (r.blob || res.blob)), text, rawText, segments: [...generatedSegments] }); }
       // 当前段开播前，先把后面 1~2 段的预生成启动起来（段间不用等）
       startPrefetch(idx + 1);
       startPrefetch(idx + 2);
+      if (deferPlayback) {
+        // v2.4.0：生成完不自动播放 — 只生成、存好，不播，等用户点对话/喇叭/播对话再播
+        const genLabel = total > 1 ? `正在生成${onlyDlg ? '对话' : '语音'}（${idx + 1}/${total}）…` : '正在生成语音…';
+        updateStatus('generating', { preview: preview30(text), messageId, label: genLabel, detail: genLabel });
+        setStatus(genLabel);
+        continue;
+      }
       const playLabel = total > 1
         ? `播放中（${typeLabel(seg.type)} ${idx + 1}/${total}）` + (synthDone < total ? ` · 已合成 ${synthDone}/${total}` : '')
         : '播放中';
@@ -1188,6 +1407,13 @@ async function speak(rawText, messageId = null) {
         if (messageId != null) { const rf = messageState.get(messageId) || {}; messageState.set(messageId, { ...rf, state: 'error', rawText, text }); }
         updateStatus('error', { error: t, preview: preview30(text), messageId }); setStatus(t, 'error');
         toast('error', '生成失败：' + t);
+      } else if (deferPlayback) {
+        // v2.4.0：已生成好、先存着不播；喇叭图标变 ▶ 可播放状态
+        const readyMsg = onlyDlg ? '已生成，点击对话播放' : '已生成，点击播放';
+        if (messageId != null) { const rr = messageState.get(messageId) || {}; messageState.set(messageId, { ...rr, state: 'ready', rawText, text, segments: [...generatedSegments] }); }
+        updateStatus('ready', { preview: preview30(text), messageId, label: readyMsg, detail: readyMsg });
+        setStatus(readyMsg, 'ok');
+        toast('success', readyMsg);
       } else { updateStatus('done', { preview: preview30(text), messageId }); toast('success', '播放完成'); setStatus('播放完成', 'ok'); }
     } else if (mySeq === speakSeq && stopRequested) {
       updateStatus('idle', { preview: preview30(text), messageId: null });
@@ -1230,7 +1456,8 @@ function bindEvents() {
   }
   if (event_types.CHARACTER_MESSAGE_RENDERED) {
     // 渲染完成作为兜底：handleMessage 内部有去重，不会重复读
-    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => handleMessage(id));
+    // v2.4.0：渲染完把这条消息里的对话文字包成可点击的，点对话文字播那一段
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => { handleMessage(id); wrapDialogueQuotes(id); });
   }
 }
 
@@ -1248,6 +1475,8 @@ function loadSettingsUI() {
   $('#fish_tts_auto_emotion').prop('checked', s.autoEmotion !== false);
   $('#fish_tts_custom_strip_tags').val(s.customStripTags || '');
   $('#fish_tts_split_voices').prop('checked', s.splitVoices !== false);
+  $('#fish_tts_only_dialogue').prop('checked', !!s.onlyDialogue);
+  $('#fish_tts_no_autoplay').prop('checked', !!s.noAutoplay);
   $('#fish_tts_onomatopoeia_as_narration').prop('checked', s.onomatopoeiaAsNarration !== false);
   $('#fish_tts_custom_onomatopoeia').val(s.customOnomatopoeia || '');
   $('#fish_tts_narration_reference_id').val(s.narrationReferenceId || '');
@@ -1280,6 +1509,9 @@ function bindSettingsUI() {
   $('#fish_tts_auto_emotion').on('change', function () { s.autoEmotion = $(this).prop('checked'); save(); });
   $('#fish_tts_custom_strip_tags').on('input', function () { s.customStripTags = $(this).val(); save(); });
   $('#fish_tts_split_voices').on('change', function () { s.splitVoices = $(this).prop('checked'); save(); });
+  $('#fish_tts_only_dialogue').on('change', function () { s.onlyDialogue = $(this).prop('checked'); if (s.onlyDialogue && !s.noAutoplay) { s.noAutoplay = true; $('#fish_tts_no_autoplay').prop('checked', true); } save(); });
+  $('#fish_tts_no_autoplay').on('change', function () { s.noAutoplay = $(this).prop('checked'); save(); });
+  $('#fish_tts_play_dialogue_btn').on('click', () => playDialogue());
   $('#fish_tts_onomatopoeia_as_narration').on('change', function () { s.onomatopoeiaAsNarration = $(this).prop('checked'); save(); });
   $('#fish_tts_custom_onomatopoeia').on('input', function () { s.customOnomatopoeia = $(this).val(); save(); });
   $('#fish_tts_narration_voice').on('change', function () { s.narrationVoiceId = $(this).val(); save(); });
@@ -1297,7 +1529,7 @@ function bindSettingsUI() {
   $('#fish_tts_manual_btn').on('click', () => manualGenerate());
   $('#fish_tts_back10_btn').on('click', () => seekBy(-10));
   $('#fish_tts_fwd10_btn').on('click', () => seekBy(10));
-  $('#fish_tts_test_btn').on('click', () => speak('你好，我是 Fish Audio 语音测试。[excited] 很高兴认识你！'));
+  $('#fish_tts_test_btn').on('click', () => speak('你好，我是 Fish Audio 语音测试。[excited] 很高兴认识你！', null, { forcePlay: true }));
   $('#fish_tts_stop_btn').on('click', () => { cancelCurrent('用户点击停止播放'); stopAudio(true); updateStatus('idle',{messageId:null}); setStatus('已停止播放'); toast('info','已停止播放'); });
   $('#fish_tts_replay_btn').on('click', async () => {
     if (lastBlob) { stopRequested = false; try { await playBlob(lastBlob); } catch (e) { setStatus(e.message, 'error'); } }
@@ -1322,7 +1554,9 @@ jQuery(async () => {
   bindSettingsUI();
   bindEvents();
   ensureFloatBar();
+  // v2.4.0：已加载的历史消息也把对话文字包成可点击的
+  setTimeout(() => { try { const c = SillyTavern.getContext(); if (c && Array.isArray(c.chat)) c.chat.forEach((m, i) => { if (m && !m.is_user) wrapDialogueQuotes(i); }); } catch (_) {} }, 1200);
   updateStatus('idle', { preview: '', messageId: null });
   renderFloatBar();
-  console.log('[Fish Audio TTS] 已加载 v2.3.1');
+  console.log('[Fish Audio TTS] 已加载 v2.4.0');
 });
